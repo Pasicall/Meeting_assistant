@@ -74,6 +74,8 @@ class TranscriptBuffer:
         start_ms: int = 0,
         end_ms: int = 0,
         duration_sec: float = 0.0,
+        *,
+        merge_adjacent: bool = True,
     ) -> None:
         text = text.strip()
         if not text:
@@ -92,7 +94,7 @@ class TranscriptBuffer:
         )
         with self._lock:
             items = self._store.setdefault(session_id, [])
-            if items and items[-1].speaker == speaker:
+            if merge_adjacent and items and items[-1].speaker == speaker:
                 last = items[-1]
                 last.text = self._merge_text(last.text, item.text)
                 last.text_raw = self._merge_text(last.text_raw, item.text_raw)

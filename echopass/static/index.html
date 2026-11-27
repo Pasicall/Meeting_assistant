@@ -1944,6 +1944,7 @@
         </nav>
         <div class="col-body no-pad">
           <div class="tab-pane active scroll-pane" id="paneTranscript" style="padding:0.7rem 1.2rem;">
+            <ul id="segmentErrors" class="hidden" aria-label="转写失败片段" aria-live="polite" style="color:var(--muted);margin:0 0 0.6rem;padding-left:1.2rem;max-height:7rem;overflow:auto;"></ul>
             <div id="transcriptList">
               <div class="transcript-empty" id="transcriptEmpty">
                 <span class="emoji">🎙️</span>
@@ -2105,9 +2106,9 @@
         </div>
       </section>
 
-      <section class="drawer-section">
+      <section class="drawer-section hidden" id="hotwordSettings">
         <h3>识别 · 热词</h3>
-        <label>专有名词，空格 / 逗号 / 顿号分隔（下发至火山豆包大模型 ASR）</label>
+        <label>专有名词，空格 / 逗号 / 顿号分隔</label>
         <input type="text" id="settingHotword" placeholder="例如：张三 李四 项目A GPT-5" />
         <div id="hotwordHint" style="font-size:0.72rem;color:var(--muted);margin-top:0.35rem;">
           建议 ≤ 50 个词；留空则不启用。热词会作为上下文下发，明显提升会议专有名词命中率。
@@ -2226,6 +2227,7 @@
       const TARGET_RATE = 16000;
       const FRAME_SAMPLES = 1600; // 100ms @ 16k
       let ctx = null, stream = null, srcNode = null, wkNode = null, silentSink = null;
+      let finishFlush = null;
       const subscribers = new Set();
 
       const WORKLET_SRC = `
@@ -2240,6 +2242,11 @@ class PcmResamplerProcessor extends AudioWorkletProcessor {
     this.batchSize = o.batchSize || 1600;
     this.batch     = new Float32Array(this.batchSize);
     this.batchPos  = 0;
+    this.port.onmessage = () => {
+      const tail = this.batch.slice(0, this.batchPos);
+      this.batchPos = 0;
+      this.port.postMessage({ tail }, [tail.buffer]);
+    };
   }
   process(inputs) {
     const ch = inputs[0] && inputs[0][0];
@@ -2317,11 +2324,13 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
           processorOptions: { targetRate: TARGET_RATE, batchSize: FRAME_SAMPLES },
         });
         wkNode.port.onmessage = (ev) => {
-          if (!subscribers.size) return;
-          const data = ev.data;
-          for (const cb of Array.from(subscribers)) {
-            try { cb(data, TARGET_RATE); } catch (_) {}
+          const data = ev.data.tail || ev.data;
+          if (data.length) {
+            for (const cb of Array.from(subscribers)) {
+              try { cb(data, TARGET_RATE); } catch (_) {}
+            }
           }
+          if (ev.data.tail && finishFlush) finishFlush();
         };
         // 保持节点在图中存活；将 worklet 的输出接到一个静音 sink
         silentSink = ctx.createGain(); silentSink.gain.value = 0;
@@ -2344,6 +2353,14 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       return {
         async subscribe(cb) { await ensure(); subscribers.add(cb); return cb; },
         unsubscribe(cb) { subscribers.delete(cb); release(); },
+        flush() {
+          if (!wkNode) return Promise.resolve();
+          return new Promise((resolve) => {
+            const timer = setTimeout(() => finishFlush && finishFlush(), 250);
+            finishFlush = () => { clearTimeout(timer); finishFlush = null; resolve(); };
+            wkNode.port.postMessage('flush');
+          });
+        },
         // 对外恒定暴露 16kHz，由 worklet 保证
         get sampleRate() { return TARGET_RATE; },
         get frameSamples() { return FRAME_SAMPLES; },
@@ -2448,6 +2465,7 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       // 页面加载时立即生成；多浏览器并发开会时各自独立。
       liveSessionId: ('sess_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8)),
       liveRunning: false,
+      liveStopping: false,
       livePaused: false,
       liveSubCb: null,
       liveStartTs: 0,
@@ -2491,6 +2509,9 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       // WebSocket
       wsCtl: null,
       asrStreaming: false,   // /api/health.asr_streaming（会议录音走火山云端 VAD）
+      asrIndependentSegments: false,
+      asrHotwords: false,
+      meetingSegments: null,
       wsAsr: null,
       asrStreamReady: false,
     };
@@ -2671,26 +2692,27 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       const sec = Math.max(0, Math.floor((ts - state.meetingStartTs) / 1000));
       return fmtHMS(sec).replace(/^00:/, '');
     }
-    function appendTranscript(speaker, text, raw, corrected, timing) {
+    function appendTranscript(speaker, text, raw, corrected, timing, segment = false) {
       const t = (text || '').trim();
       if (!t) return;
       const who = speaker || '未知';
       const startMs = (timing && typeof timing.start_ms === 'number') ? timing.start_ms : 0;
       const endMs = (timing && typeof timing.end_ms === 'number') ? timing.end_ms : startMs;
       const durSec = (timing && typeof timing.duration_sec === 'number') ? timing.duration_sec : 0;
+      const ts = segment ? state.meetingStartTs + startMs : Date.now();
       const last = state.transcriptLines[state.transcriptLines.length - 1];
-      if (last && last.who === who) {
+      if (last && last.who === who && !(segment && state.asrIndependentSegments)) {
         last.text = mergeOverlappingText(last.text, t);
         last.raw = mergeOverlappingText(last.raw || '', raw || t);
         last.corrected = last.corrected || !!corrected;
-        last.ts = Date.now();
+        last.ts = ts;
         // 时间窗合并：start 取较小，end 取较大；时长累加
         if (startMs && (!last.start_ms || startMs < last.start_ms)) last.start_ms = startMs;
         if (endMs && endMs > (last.end_ms || 0)) last.end_ms = endMs;
         last.duration_sec = (last.duration_sec || 0) + durSec;
       } else {
         state.transcriptLines.push({
-          who, text: t, raw: raw || t, corrected: !!corrected, ts: Date.now(),
+          who, text: t, raw: raw || t, corrected: !!corrected, ts,
           start_ms: startMs, end_ms: endMs, duration_sec: durSec,
         });
       }
@@ -2711,17 +2733,27 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       const v = parseFloat($('settingThreshold').value);
       return Number.isFinite(v) ? v : 0.45;
     }
+    function getHotword() {
+      return state.asrHotwords ? $('settingHotword').value.trim() : '';
+    }
+    function applyAsrHealth(health) {
+      state.asrStreaming = !!health.asr_streaming;
+      state.asrIndependentSegments = !!health.asr_independent_segments;
+      state.asrHotwords = !!health.asr_hotwords;
+      $('hotwordSettings').classList.toggle('hidden', !state.asrHotwords);
+    }
     function setRecUi(kind) {
       const status = $('recStatus');
       status.classList.remove('recording', 'paused', 'stopped');
       if (kind === 'recording') { status.classList.add('recording'); status.textContent = '录音中…'; }
       else if (kind === 'paused') { status.classList.add('paused'); status.textContent = '已暂停'; }
+      else if (kind === 'finishing') { status.classList.add('paused'); status.textContent = '正在完成转写…'; }
       else { status.classList.add('stopped'); status.textContent = '未开始'; }
 
       // 按钮显隐
       $('btnRecStart').classList.toggle('hidden', kind !== 'stopped');
-      $('btnRecPause').classList.toggle('hidden', kind === 'stopped');
-      $('btnRecStop').classList.toggle('hidden', kind === 'stopped');
+      $('btnRecPause').classList.toggle('hidden', kind !== 'recording' && kind !== 'paused');
+      $('btnRecStop').classList.toggle('hidden', kind !== 'recording' && kind !== 'paused');
 
       // 暂停按钮图标切换
       const pauseIcon = $('pauseIcon');
@@ -2769,8 +2801,7 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
         sample_rate: String(sharedMic.sampleRate || 16000),
         threshold: String(getThreshold()),
       });
-      const hwEl = $('settingHotword');
-      const hw = hwEl ? (hwEl.value || '').trim() : '';
+      const hw = getHotword();
       if (hw) params.set('hotword', hw);
       return new Promise((resolve, reject) => {
         const ws = new WebSocket(proto + location.host + '/ws/asr?' + params.toString());
@@ -2797,20 +2828,94 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       } catch (_) {}
     }
 
+    function createMeetingSegments(vad, sessionId, maxSegmentSec) {
+      const hardMaxSec = maxSegmentSec ?? Infinity;
+      const maxSec = Math.min(hardMaxSec, Math.max(0.5, vad.max_sec ?? 8));
+      const minSec = Math.min(maxSec, Math.max(0, vad.min_sec ?? 2.5));
+      const silenceMs = Math.max(0, vad.silence_ms ?? 500);
+      const silenceThreshold = Math.max(0, vad.silence_thresh_rms ?? 0.01);
+      const maxPending = 8;
+      let rate = 16000, samples = 0, silentSamples = 0, offsetMs = 0;
+      let frames = [], pending = 0;
+      let queue = Promise.resolve();
+
+      function reportFailure(startMs, message) {
+        const errors = $('segmentErrors');
+        const item = document.createElement('li');
+        item.textContent = `${fmtHMS(startMs / 1000)} 转写失败 · ${message}`;
+        errors.classList.remove('hidden');
+        errors.appendChild(item);
+        errors.scrollTop = errors.scrollHeight;
+      }
+
+      function flush() {
+        if (!samples) return;
+        const captured = frames;
+        const sampleCount = samples;
+        const startMs = offsetMs;
+        const sampleRate = rate;
+        frames = [];
+        samples = silentSamples = 0;
+        if (sampleCount < 64) return;
+        if (pending >= maxPending) {
+          reportFailure(startMs, '待转写片段过多');
+          return;
+        }
+        pending++;
+        const params = new URLSearchParams({
+          sample_rate: String(sampleRate), session_id: sessionId, threshold: String(getThreshold()),
+          is_final: 'true', offset_ms: String(startMs),
+        });
+        const hw = getHotword();
+        if (hw) params.set('hotword', hw);
+        queue = queue.then(async () => {
+          const pcm = new Float32Array(sampleCount);
+          let offset = 0;
+          for (const frame of captured) { pcm.set(frame, offset); offset += frame.length; }
+          const result = await api('/api/recognize_pcm?' + params.toString(), {
+            method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: pcm,
+          });
+          appendTranscript(result.speaker || '未知说话人', result.text, result.text_raw,
+            result.llm_corrected, result, true);
+        }).catch((error) => reportFailure(startMs, error.message)).finally(() => { pending--; });
+      }
+
+      function feed(frame, sampleRate) {
+        let energy = 0;
+        for (const sample of frame) energy += sample * sample;
+        const speaking = Math.sqrt(energy / frame.length) > silenceThreshold;
+        if (samples && samples + frame.length > hardMaxSec * rate) flush();
+        if (!samples) {
+          if (!speaking) return;
+          rate = sampleRate;
+          offsetMs = Math.max(0, Math.round((recTrack.durationSec - frame.length / rate) * 1000));
+        }
+        frames.push(frame);
+        samples += frame.length;
+        silentSamples = speaking ? 0 : silentSamples + frame.length;
+        if (samples >= maxSec * rate ||
+            (silentSamples > 0 && samples >= minSec * rate && silentSamples * 1000 >= silenceMs * rate)) {
+          flush();
+        }
+      }
+
+      return { feed, flush, finish() { flush(); return queue; } };
+    }
+
     async function startLive() {
-      if (state.liveRunning) return;
+      if (state.liveRunning || state.liveStopping || $('btnRecStart').disabled) return;
+      $('btnRecStart').disabled = true;
       try {
-        if (state.asrStreaming === false) {
-          try {
-            const h = await api('/api/health');
-            state.asrStreaming = !!h.asr_streaming;
-          } catch (_) {}
-        }
-        if (!state.asrStreaming) {
-          throw new Error('ASR 流式未启用，请在 config 中设置 asr.volc.streaming: true 并重启服务');
-        }
+        const health = await api('/api/health');
+        applyAsrHealth(health);
+        const segments = state.asrStreaming ? null
+          : createMeetingSegments(health.vad || {}, state.liveSessionId, health.asr_max_segment_sec);
+        state.meetingSegments = segments;
+        $('segmentErrors').classList.add('hidden');
+        $('segmentErrors').textContent = '';
         state.transcriptLines = [];
         state.currentPartial = '';
+        state.currentSpeakerHint = '';
         state.meetingStartTs = Date.now();
         state.liveStartTs = state.meetingStartTs;
         state.livePausedAt = 0; state.livePausedTotalMs = 0;
@@ -2826,7 +2931,7 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
         renderSpeakersStats();
         EchoPassChapters.renderChapters();
         updateHeaderDate();
-        await api('/api/asr_reset?session_id=' + encodeURIComponent(state.liveSessionId), { method: 'POST' }).catch(() => {});
+        await api('/api/asr_reset?session_id=' + encodeURIComponent(state.liveSessionId), { method: 'POST' });
         try {
           await api('/api/meeting/participants', {
             method: 'POST',
@@ -2837,11 +2942,12 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
             }),
           });
         } catch (_) {}
-        await connectAsrStream();
+        if (!segments) await connectAsrStream();
         await recTrack.start(() => { drawWaveform(); });
-        state.liveSubCb = await sharedMic.subscribe((frame) => {
+        state.liveSubCb = await sharedMic.subscribe((frame, rate) => {
           if (!state.liveRunning || state.livePaused) return;
-          sendAsrStreamFrame(frame);
+          if (segments) segments.feed(frame, rate);
+          else sendAsrStreamFrame(frame);
         });
         state.liveRunning = true;
         setRecUi('recording');
@@ -2850,13 +2956,18 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
         renderTranscript();
         if (!wakeRunning) enableWake().catch(() => {});
       } catch (e) {
+        disconnectAsrStream();
+        recTrack.stop();
         toast('开始录音失败：' + (e && e.message ? e.message : '未知错误'));
         setRecUi('stopped');
+      } finally {
+        $('btnRecStart').disabled = false;
       }
     }
 
     function pauseLive() {
       if (!state.liveRunning || state.livePaused) return;
+      if (state.meetingSegments) state.meetingSegments.flush();
       state.livePaused = true;
       state.livePausedAt = Date.now();
       setRecUi('paused');
@@ -2872,13 +2983,23 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       renderTranscript();
     }
     async function stopLive() {
-      if (!state.liveRunning) return;
+      if (!state.liveRunning || state.liveStopping) return;
+      state.liveStopping = true;
+      stopRecTimer();
+      const segments = state.meetingSegments;
+      if (segments) {
+        setRecUi('finishing');
+        setSaveStatus('saving');
+        await sharedMic.flush();
+      }
       state.liveRunning = false;
       state.livePaused = false;
       disconnectAsrStream();
       if (state.liveSubCb) { sharedMic.unsubscribe(state.liveSubCb); state.liveSubCb = null; }
       recTrack.stop();
-      stopRecTimer();
+      if (wakeRunning) disableWake();
+      if (segments) await segments.finish();
+      state.liveStopping = false;
       setRecUi('stopped');
       setSaveStatus('saved');
       renderTranscript();
@@ -2889,8 +3010,6 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       EchoPassChapters.renderChapters();
       // 结束时最后一次纪要刷新
       if (state.transcriptLines.length) refreshSummary(true).catch(() => {});
-      // 唤醒监听与会议录音同步：结束会议即关闭 KWS/唤醒订阅
-      if (wakeRunning) disableWake();
     }
 
     $('btnRecStart').onclick = startLive;
@@ -3643,8 +3762,7 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
         const buf = pcm.buffer.slice(pcm.byteOffset, pcm.byteOffset + pcm.byteLength);
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort('timeout'), 30000);
-        const hwEl = $('settingHotword');
-        const hw = hwEl ? (hwEl.value || '').trim() : '';
+        const hw = getHotword();
         const url = '/api/recognize_pcm?sample_rate=' + rate
           + '&threshold=' + th
           + '&session_id=' + encodeURIComponent(sessionId)
@@ -3740,8 +3858,7 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
         const buf = pcm.buffer.slice(pcm.byteOffset, pcm.byteOffset + pcm.byteLength);
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort('timeout'), 30000);
-        const hwEl = $('settingHotword');
-        const hw = hwEl ? (hwEl.value || '').trim() : '';
+        const hw = getHotword();
         const url = '/api/recognize_pcm?sample_rate=' + rate
           + '&threshold=' + th
           + '&session_id=' + sid
@@ -3942,7 +4059,7 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       grid.innerHTML = '<div class="health-card"><div class="k">状态</div><div class="v">加载中…</div></div>';
       try {
         const h = await api('/api/health');
-        state.asrStreaming = !!h.asr_streaming;
+        applyAsrHealth(h);
         wakeAckAudioRel = typeof h.wake_ack_audio === 'string' ? h.wake_ack_audio.trim() : '';
         if (h.kws_keywords) {
           $('settingKwsKeywords').textContent = h.kws_keywords;
@@ -3955,11 +4072,13 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
         const cards = [
           ['声纹模型', h.model_ready ? ['ok', '已就绪'] : ['warn', '加载中']],
           ['语音唤醒', h.kws_enabled === false ? ['warn', '已关闭（无本地 KWS）'] : ['ok', '小云小云 KWS']],
-          ['ASR', h.asr_ready ? ['ok', (() => {
+          ['ASR', h.asr_provider === 'sensevoice'
+            ? [h.asr_ready ? 'ok' : 'warn', 'SenseVoice · 分段转写' + (h.asr_ready ? '' : ' · 未就绪')]
+            : h.asr_ready ? ['ok', (() => {
             const p = String(h.asr_provider || '');
             const streamTag = h.asr_streaming ? ' · 云端VAD' : '';
             if (p === 'volcengine/bigmodel') return '火山 · 豆包大模型' + streamTag;
-            if (p === 'volcengine/common' || p === 'volcengine') return '火山 · 通用流式' + streamTag;
+            if (p === 'volcengine/common' || p === 'volcengine') return '火山 · 通用' + streamTag;
             if (p.startsWith('volcengine')) return '火山云端' + streamTag;
             return (h.funasr_local_weights ? '本地权重' : 'Hub 模型') + streamTag;
           })()] : ['warn', '待加载']],
@@ -4224,6 +4343,7 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
           } else if (m.type === 'tts_finished') {
             setFabTtsState('done');
           } else if (m.type === 'asr_interim') {
+            if (state.meetingSegments) return;
             const evtSid = (m.session_id != null) ? String(m.session_id).trim() : '';
             if (evtSid && evtSid !== state.liveSessionId) return;
             const p = m.payload || {};
@@ -4231,6 +4351,7 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
             state.currentPartial = t;
             renderTranscript();
           } else if (m.type === 'asr_final') {
+            if (state.meetingSegments) return;
             const evtSid = (m.session_id != null) ? String(m.session_id).trim() : '';
             if (evtSid && evtSid !== state.liveSessionId) return;
             const p = m.payload || {};
@@ -4821,8 +4942,6 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
 
     // 判断是否可以导出：非录音状态 + 已有 PCM 数据
     function canExportMeeting() {
-      const recording = !$('btnRecStart').classList.contains('hidden') === false; // 录音中
-      // 更直观：根据状态条判断
       const statusEl = $('recStatus');
       const isStopped = statusEl && statusEl.classList.contains('stopped');
       return !!(recTrack && recTrack.hasData && isStopped);

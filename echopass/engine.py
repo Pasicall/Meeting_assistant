@@ -1,11 +1,13 @@
 # EchoPass · 推理引擎：CAM++ 声纹 + FunASR ASR/VAD/标点/KWS。
 # CAM++ 模型与权重来源于 3D-Speaker（Apache-2.0），详见仓库根 NOTICE。
+import asyncio
 import io
 import os
 import re
 import tempfile
 import pathlib
 import threading
+from functools import partial
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -362,11 +364,14 @@ class StreamingASREngine:
     _DEMO_TOKEN = ""
     # 通用版 cluster，仅 API=common 时用；API=bigmodel 时忽略。
     _DEMO_CLUSTER = "volcengine_streaming_common"
+    supports_hotwords = True
+    independent_segments = False
+    segment_capacity = 0
 
     def __init__(self, base_dir: Optional[pathlib.Path] = None) -> None:
         del base_dir  # 仅为了兼容老调用签名，这里不再使用本地权重
-        self._model = None
         self._client = None
+        self._client_lock = threading.Lock()
 
         # 配置来源优先级：环境变量 > config/*.yaml > 类内置默认
         from echopass.config import cfg, to_bool
@@ -563,8 +568,11 @@ class StreamingASREngine:
         return False
 
     def _ensure_model(self) -> None:
-        if self._model is not None:
-            return
+        with self._client_lock:
+            if self._client is None:
+                self._client = self._create_client()
+
+    def _create_client(self):
         missing = [
             name
             for name, val in (
@@ -583,7 +591,7 @@ class StreamingASREngine:
         if self._api == "bigmodel":
             from echopass.volc_bigmodel_asr import VolcBigmodelAsrClient
 
-            self._client = VolcBigmodelAsrClient(
+            return VolcBigmodelAsrClient(
                 app_key=self._appid,
                 access_key=self._token,
                 resource_id=self._resource_id,
@@ -596,26 +604,60 @@ class StreamingASREngine:
                 enable_itn=self._volc_enable_itn,
                 enable_ddc=self._volc_enable_ddc,
             )
-        else:
-            if not self._cluster:
-                import logging
-                logging.getLogger("echopass").warning(
-                    "SPEAKER_VOLC_ASR_CLUSTER 未设置：将以空串发送，火山通用版会拒绝。"
-                )
-            from echopass.volc_asr import VolcAsrClient
-
-            self._client = VolcAsrClient(
-                appid=self._appid,
-                token=self._token,
-                cluster=self._cluster,
-                ws_url=self._ws_url,
-                uid=self._uid,
-                language=self._language,
-                workflow=self._workflow,
-                seg_duration_ms=self._seg_ms,
+        if not self._cluster:
+            import logging
+            logging.getLogger("echopass").warning(
+                "SPEAKER_VOLC_ASR_CLUSTER 未设置：将以空串发送，火山通用版会拒绝。"
             )
-        # app.py 的 /api/health 和预加载会用 _model is not None 判断就绪
-        self._model = self._client
+        from echopass.volc_asr import VolcAsrClient
+
+        return VolcAsrClient(
+            appid=self._appid,
+            token=self._token,
+            cluster=self._cluster,
+            ws_url=self._ws_url,
+            uid=self._uid,
+            language=self._language,
+            workflow=self._workflow,
+            seg_duration_ms=self._seg_ms,
+        )
+
+    async def preload(self) -> None:
+        await asyncio.get_running_loop().run_in_executor(None, self._ensure_model)
+
+    async def check_ready(self) -> bool:
+        return self._client is not None
+
+    async def create_stream(self):
+        from echopass.volc_bigmodel_stream import VolcBigmodelStreamingSession
+
+        await self.preload()
+        return VolcBigmodelStreamingSession(
+            app_key=self.volc_app_key,
+            access_key=self.volc_access_key,
+            resource_id=self.volc_resource_id,
+            ws_url=self.ws_url,
+            model_name=self.volc_model_name,
+            uid=self.volc_uid,
+            seg_duration_ms=self.volc_seg_ms,
+            enable_punc=self.volc_enable_punc,
+            enable_nonstream=self.volc_enable_nonstream,
+            enable_itn=self.volc_enable_itn,
+            enable_ddc=self.volc_enable_ddc,
+            show_utterances=self.volc_show_utterances,
+            end_window_size=self.volc_end_window_size,
+            force_to_speech_time=self.volc_force_to_speech_time,
+            connect_timeout=self.volc_stream_connect_timeout,
+            recv_timeout=self.volc_stream_recv_timeout,
+        )
+
+    async def transcribe_segment(
+        self, pcm_16k: np.ndarray, session_id: str, *,
+        is_final: bool = False, hotword: Optional[str] = None,
+    ) -> str:
+        return await asyncio.get_running_loop().run_in_executor(
+            None, partial(self.transcribe_chunk, pcm_16k, session_id, is_final, hotword),
+        )
 
     def reset_session(self, session_id: str) -> None:
         """每段 PCM = 独立 WS 会话，服务端无跨请求状态。释放该 session 的互斥锁表项，避免 dict 无限增长。"""
@@ -681,6 +723,20 @@ class StreamingASREngine:
             finally:
                 if sem is not None:
                     sem.release()
+
+
+def create_asr_engine():
+    from echopass.config import cfg
+
+    # 新配置模板选择 SenseVoice；缺少 provider 的已有配置沿用火山 ASR。
+    provider = cfg("asr.provider", "SPEAKER_ASR_PROVIDER", "volcengine", str).strip().lower()
+    if provider == "volcengine":
+        return StreamingASREngine()
+    if provider == "sensevoice":
+        from echopass.sensevoice import SenseVoiceASREngine
+
+        return SenseVoiceASREngine()
+    raise ValueError(f"未知 asr.provider {provider!r}，可选值为 sensevoice、volcengine")
 
 
 # ---------------------------------------------------------------------------

@@ -49,7 +49,7 @@ fi
 
 echo ""
 echo "────────────────────────────────────────────────────────────"
-echo "配置（必改密钥）"
+echo "配置 EchoPass"
 echo "  用编辑器打开: $ROOT/config/prod.yaml"
 if [[ "$(uname -s 2>/dev/null)" = "Darwin" ]]; then
   echo "  示例: open -e \"$ROOT/config/prod.yaml\""
@@ -57,7 +57,8 @@ else
   echo "  示例: ${EDITOR:-nano} \"$ROOT/config/prod.yaml\""
 fi
 echo ""
-echo "  必配项（无则无法转写/纪要/助手）见下方「必配项」与 prod.yaml 内 ☆ 标记。"
+echo "  默认使用 SenseVoice。首次启动前按 docs/LOCAL_QUICKSTART.md 下载权重。"
+echo "  根据使用的功能填写 prod.yaml 内的可选服务配置。"
 echo ""
 echo "然后一键启动："
 echo "  · 首次拉 CAM++ 等模型（需联网）:"

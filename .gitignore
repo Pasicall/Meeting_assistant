@@ -53,3 +53,10 @@ config/prod.yaml
 config/local.yaml
 config/dev.local.yaml
 config/*.local.yaml
+
+# Keep guides and assets referenced by the README.
+/docs/*
+!/docs/LOCAL_QUICKSTART.md
+!/docs/assets/
+/docs/assets/*
+!/docs/assets/echopass-ui-screenshot.png

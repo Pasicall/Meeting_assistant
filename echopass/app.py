@@ -19,7 +19,8 @@
 #   export SPEAKER_DEMO_PG_DSN=""                      # 与默认一致，仅用内存
 # 建表：psql ... -f sql/schema.sql
 #
-# ASR 后端：火山引擎云端流式 ASR（openspeech v2 WebSocket）
+# ASR 后端由 asr.provider 选择，SPEAKER_ASR_PROVIDER 可覆盖配置。
+# 以下 SPEAKER_VOLC_ASR_* 用于火山 ASR。
 #   export SPEAKER_VOLC_ASR_APPID=...         # 必需
 #   export SPEAKER_VOLC_ASR_TOKEN=...         # 必需
 #   export SPEAKER_VOLC_ASR_CLUSTER=...       # 必需
@@ -72,8 +73,11 @@ import os
 import re
 import sys
 import logging
+import time
 import zipfile
+from contextlib import asynccontextmanager
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -138,17 +142,19 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 from echopass.engine import (
     CamPlusSpeakerEngine,
     DEFAULT_MODEL_ID,
-    StreamingASREngine,
+    create_asr_engine,
     LLMCorrector,
     KWSEngine,
 )
 from echopass.agent.dialogue_manager import DialogueManager
 from echopass.agent.llm_client import LLMChatClient
 from echopass.agent.participants import ParticipantsRegistry
+from echopass.asr_errors import ASRSegmentError
 from echopass.asr_stream_pool import AsrStreamPool
 from echopass.meeting.cross_meeting import CrossMeetingRef, CrossMeetingSummarizer
 from echopass.meeting.summarizer import MeetingSummarizer
@@ -156,7 +162,6 @@ from echopass.meeting.transcript_buffer import TranscriptBuffer
 from echopass.session.manager import SessionManager
 from echopass.transport.schemas import event_message
 from echopass.transport.websocket_server import WebSocketHub
-from echopass.volc_bigmodel_stream import VolcBigmodelStreamingSession
 from echopass.config import cfg, config_path, to_bool
 
 SIM_THRESHOLD = cfg("speaker.threshold", "SPEAKER_DEMO_THRESHOLD", 0.45, float)
@@ -179,12 +184,14 @@ PG_DSN = _pg_dsn_raw if _pg_dsn_raw else None
 engine = CamPlusSpeakerEngine(
     repo_root=REPO_ROOT, model_id=MODEL_ID, pg_dsn=PG_DSN
 )
-# ASR 引擎：火山引擎云端流式 ASR。base_dir 保留仅为向后兼容签名（已不再使用）。
 # KWS 仍用本地 FunASR，权重目录沿用 asr.funasr_base / SPEAKER_FUNASR_BASE。
 _funasr_base = cfg("asr.funasr_base", "SPEAKER_FUNASR_BASE", "", str)
 FUNASR_BASE = Path(_funasr_base).resolve() if _funasr_base else (REPO_ROOT / "pretrained" / "funasr")
-asr_engine = StreamingASREngine(base_dir=FUNASR_BASE)
-asr_stream_pool = AsrStreamPool()
+asr_engine = create_asr_engine()
+asr_stream_pool = AsrStreamPool() if asr_engine.asr_streaming_enabled else None
+_asr_max_segment_sec = getattr(asr_engine, "max_segment_sec", None)
+_segment_locks = WeakValueDictionary()
+_segments_pending = 0
 
 # LLM：仓库不含密钥；在 config 或环境变量中填写 llm.api_url / api_key / model。
 _llm_url   = cfg("llm.api_url", "SPEAKER_LLM_API_URL", "", str)
@@ -193,7 +200,7 @@ _llm_model = cfg("llm.model",   "SPEAKER_LLM_MODEL",   "", str)
 _llm_timeout = max(5.0, cfg("llm.timeout_sec", "SPEAKER_LLM_TIMEOUT_SEC", 120.0, float))
 _asr_llm_correction = cfg("llm.asr_correction", "SPEAKER_ASR_LLM_CORRECTION", False, to_bool)
 # ASR 热词（前端 query 参数 hotword 优先级更高）
-_asr_hotword_env = cfg("asr.hotword", "SPEAKER_ASR_HOTWORD", "", str)
+_asr_hotword_env = cfg("asr.hotword", "SPEAKER_ASR_HOTWORD", "", str) if asr_engine.supports_hotwords else ""
 llm_corrector = LLMCorrector(api_url=_llm_url, api_key=_llm_key, model=_llm_model)
 llm_chat = LLMChatClient(
     api_url=_llm_url, api_key=_llm_key, model=_llm_model, timeout_sec=_llm_timeout,
@@ -243,10 +250,10 @@ _tts_volc_ws_url = cfg(
     "wss://openspeech.bytedance.com/api/v3/tts/bidirection", str,
 )
 _tts_volc_appid = (cfg("tts.volc.appid", "SPEAKER_TTS_VOLC_APPID", "", str) or "").strip()
-if not _tts_volc_appid:
+if _tts_provider == "volc_bidirection" and not _tts_volc_appid:
     _tts_volc_appid = (cfg("asr.volc.appid", "SPEAKER_VOLC_ASR_APPID", "", str) or "").strip()
 _tts_volc_access_key = (cfg("tts.volc.access_key", "SPEAKER_TTS_VOLC_ACCESS_KEY", "", str) or "").strip()
-if not _tts_volc_access_key:
+if _tts_provider == "volc_bidirection" and not _tts_volc_access_key:
     _tts_volc_access_key = (cfg("asr.volc.token", "SPEAKER_VOLC_ASR_TOKEN", "", str) or "").strip()
 # 默认 seed-tts-2.0：与多数新公版「大模型 2.0」音色一致；若只用 1.0 音色请改 volc.service_type.10029
 _tts_volc_resource_id = cfg(
@@ -357,7 +364,7 @@ app.add_middleware(
 )
 
 
-# ── 启动预热：把 CAM++ / FunASR ASR / KWS 三个模型在服务起来之前就加载好 ──
+# ── 启动预热：CAM++ / 选定的 ASR / 可选 KWS ──
 # 默认开启；如需保留懒加载（例如调试时想快速重启），设 SPEAKER_PRELOAD_MODELS=0
 _PRELOAD_MODELS = cfg("preload_models", "SPEAKER_PRELOAD_MODELS", True, to_bool)
 
@@ -368,30 +375,24 @@ async def _preload_models() -> None:
         logger.info("模型预加载已关闭（SPEAKER_PRELOAD_MODELS=0），将使用懒加载")
         return
 
-    import asyncio
-    import time
-
-    loop = asyncio.get_event_loop()
-
-    async def _warm(name: str, fn) -> None:
+    async def _warm(name: str, task) -> None:
         t0 = time.perf_counter()
         try:
-            # 兼容 Python 3.8（无 asyncio.to_thread）：用默认线程池执行同步加载
-            await loop.run_in_executor(None, fn)
+            await task
             logger.info("预加载完成: %s (%.2fs)", name, time.perf_counter() - t0)
         except Exception as e:  # noqa: BLE001
             logger.exception("预加载失败: %s -> %s", name, e)
 
     logger.info(
-        "开始预加载模型 (CAM++ / 火山 ASR%s) ...",
-        " / KWS" if _kws_enabled else "",
+        "开始预加载模型 (CAM++ / %s%s) ...",
+        asr_engine.provider, " / KWS" if _kws_enabled else "",
     )
     tasks = [
-        _warm("CAM++ 说话人模型", engine._ensure_model),
-        _warm("火山云端 ASR", asr_engine._ensure_model),
+        _warm("CAM++ 说话人模型", run_in_threadpool(engine._ensure_model)),
+        _warm(asr_engine.provider, asr_engine.preload()),
     ]
     if _kws_enabled:
-        tasks.append(_warm("KWS 唤醒词模型", kws_engine._ensure_model))
+        tasks.append(_warm("KWS 唤醒词模型", run_in_threadpool(kws_engine._ensure_model)))
     await asyncio.gather(*tasks)
     logger.info("全部模型预加载完成")
 
@@ -641,28 +642,6 @@ def _resample_pcm16k(pcm: np.ndarray, sample_rate: int) -> np.ndarray:
     return torchaudio.functional.resample(wav_t, sample_rate, 16000).numpy()
 
 
-def _build_volc_stream(hotword: Optional[str]) -> VolcBigmodelStreamingSession:
-    asr_engine._ensure_model()
-    return VolcBigmodelStreamingSession(
-        app_key=asr_engine.volc_app_key,
-        access_key=asr_engine.volc_access_key,
-        resource_id=asr_engine.volc_resource_id,
-        ws_url=asr_engine.ws_url,
-        model_name=asr_engine.volc_model_name,
-        uid=asr_engine.volc_uid,
-        seg_duration_ms=asr_engine.volc_seg_ms,
-        enable_punc=asr_engine.volc_enable_punc,
-        enable_nonstream=asr_engine.volc_enable_nonstream,
-        enable_itn=asr_engine.volc_enable_itn,
-        enable_ddc=asr_engine.volc_enable_ddc,
-        show_utterances=asr_engine.volc_show_utterances,
-        end_window_size=asr_engine.volc_end_window_size,
-        force_to_speech_time=asr_engine.volc_force_to_speech_time,
-        connect_timeout=asr_engine.volc_stream_connect_timeout,
-        recv_timeout=asr_engine.volc_stream_recv_timeout,
-    )
-
-
 def _build_meeting_context(session_id: str) -> str:
     """取 transcript_buffer 里最近的若干条发言，拼成可读的上下文喂给 LLM。"""
     items = transcript_buffer.list_items(session_id)
@@ -684,15 +663,18 @@ def _build_meeting_context(session_id: str) -> str:
 
 
 @app.get("/api/health")
-def health():
+async def health():
     return {
         "ok": True,
         "model_ready": engine._model is not None,
-        "asr_ready": asr_engine._model is not None,
+        "asr_ready": await asr_engine.check_ready(),
         "asr_provider": asr_engine.provider,
         "asr_streaming": asr_engine.asr_streaming_enabled,
         "asr_ws_url": asr_engine.ws_url,
-        "asr_max_concurrent": getattr(asr_engine, "max_concurrent", 0),
+        "asr_max_concurrent": asr_engine.max_concurrent,
+        "asr_hotwords": asr_engine.supports_hotwords,
+        "asr_independent_segments": asr_engine.independent_segments,
+        "asr_max_segment_sec": _asr_max_segment_sec,
         # 兼容保留（前端 status lamp 仍引用这两个字段）：云端引擎下值固定
         "funasr_base": str(FUNASR_BASE),
         "funasr_local_weights": True,
@@ -708,7 +690,7 @@ def health():
         "model_id": MODEL_ID,
         "threshold": SIM_THRESHOLD,
         "persistence": "postgresql" if engine._pg_dsn else "memory",
-        "speakers": engine.list_speakers(),
+        "speakers": await run_in_threadpool(engine.list_speakers),
         # 相对 echopass/static/，如 audio/wake_ack.mp3；空表示不播放
         "wake_ack_audio": _wake_ack_audio,
         "vad": {
@@ -776,8 +758,9 @@ async def ws_asr_stream(
     hotword: Optional[str] = None,
 ):
     """会议录音 ASR 长连接：浏览器持续送 PCM，火山云端 VAD 产出 definite utterances。"""
-    if not asr_engine.asr_streaming_enabled:
-        await websocket.close(code=4403, reason="ASR streaming disabled")
+    if asr_stream_pool is None:
+        await websocket.accept()
+        await websocket.close(code=4403, reason=f"{asr_engine.provider} uses /api/recognize_pcm")
         return
 
     sid = _normalize_session_id(session_id)
@@ -788,7 +771,7 @@ async def ws_asr_stream(
 
     await websocket.accept()
     try:
-        stream = _build_volc_stream(hw)
+        stream = await asr_engine.create_stream()
     except Exception as exc:  # noqa: BLE001
         logger.exception("创建 ASR 流式会话失败 session_id=%s", sid)
         await websocket.close(code=4500, reason=str(exc))
@@ -987,6 +970,41 @@ async def identify_pcm(
     )
 
 
+@asynccontextmanager
+async def _ordered_segments(session_id: str, *, admit: bool = False):
+    """串行处理同一会议的识别、纠错、写入及重置。"""
+    global _segments_pending
+    capacity = asr_engine.segment_capacity
+    if admit and capacity and _segments_pending >= capacity:
+        raise ASRSegmentError(503, "转写队列已满，本段未转写")
+    lock = _segment_locks.get(session_id)
+    if lock is None:
+        lock = _segment_locks[session_id] = asyncio.Lock()
+    if admit:
+        _segments_pending += 1
+    try:
+        async with lock:
+            yield
+    finally:
+        if admit:
+            _segments_pending -= 1
+
+
+def _prepare_segment(pcm: np.ndarray, sample_rate: int, threshold: float, is_final: bool):
+    # Torch 需要可写的输入；HTTP 请求体上的 NumPy 视图为只读。
+    pcm_16k = _resample_pcm16k(pcm.copy(), sample_rate)
+    if asr_engine.independent_segments or is_final:
+        if not np.isfinite(pcm_16k).all():
+            raise ValueError("PCM 包含无效采样值")
+        if np.max(np.abs(pcm_16k)) < 1e-5:
+            return None, None, 0.0, []
+        if pcm_16k.size < 8000:
+            # 尾段过短时仍可转写，CAM++ 至少需要约 0.5 秒。
+            return pcm_16k, None, 0.0, []
+    emb = engine.embedding_from_pcm_float32(pcm_16k, 16000)
+    return (pcm_16k, *engine.identify(emb, threshold))
+
+
 @app.post("/api/recognize_pcm")
 async def recognize_pcm(
     request: Request,
@@ -997,38 +1015,53 @@ async def recognize_pcm(
     hotword: Optional[str] = None,
     offset_ms: int = 0,
 ):
-    """说话人识别 + 流式语音转录。浏览器每 2.5s 发一段 PCM，服务端返回说话人和文本。"""
+    """对一段单声道 float32 PCM 进行说话人识别和转写。"""
     th = threshold if threshold is not None else SIM_THRESHOLD
+    if sample_rate <= 0:
+        raise HTTPException(400, "sample_rate 必须为正数")
+    sid = _normalize_session_id(session_id)
+    queued_at = time.monotonic()
+    try:
+        async with _ordered_segments(sid, admit=True):
+            if asr_engine.independent_segments:
+                logger.info("%s session=%s offset_ms=%d session_queue=%.3fs",
+                            asr_engine.provider, sid, offset_ms, time.monotonic() - queued_at)
+            return await _recognize_segment(request, sample_rate, sid, is_final, th, hotword, offset_ms)
+    except ASRSegmentError as exc:
+        logger.warning("%s session=%s offset_ms=%d: %s", asr_engine.provider, sid, offset_ms, exc)
+        raise HTTPException(exc.status_code, str(exc)) from exc
+
+
+async def _recognize_segment(
+    request: Request, sample_rate: int, sid: str, is_final: bool,
+    th: float, hotword: Optional[str], offset_ms: int,
+) -> RecognizeResponse:
     body = await request.body()
     if len(body) < 256:
         raise HTTPException(400, "PCM 过短")
     if len(body) % 4 != 0:
         raise HTTPException(400, "PCM 长度须为 4 的倍数（float32）")
-    pcm = np.frombuffer(body, dtype=np.float32)
-    sid = _normalize_session_id(session_id)
-    _touch_session(sid)
+    pcm = np.frombuffer(body, dtype="<f4")
     # 本段音频时长（按请求里的 sample_rate 折算；与重采样无关）
-    duration_sec = float(pcm.size) / float(sample_rate) if sample_rate > 0 else 0.0
+    duration_sec = pcm.size / sample_rate
+    if _asr_max_segment_sec is not None and duration_sec > _asr_max_segment_sec:
+        raise ASRSegmentError(400, f"单段音频最长 {_asr_max_segment_sec} 秒")
+    _touch_session(sid)
     start_ms = int(offset_ms or 0)
     end_ms = int(start_ms + round(duration_sec * 1000))
     await emit_event("audio_chunk_received", session_id=sid, payload={"sample_rate": sample_rate, "samples": int(pcm.size), "is_final": bool(is_final)})
 
-    # 说话人识别
     try:
-        emb = engine.embedding_from_pcm_float32(pcm, sample_rate)
+        pcm_16k, spk, best, scores = await run_in_threadpool(_prepare_segment, pcm, sample_rate, th, is_final)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
-    spk, best, scores = engine.identify(emb, th)
     spk, best, scores = _apply_participants_filter(sid, spk, best, scores, th)
     score_items = [ScoreItem(name=n, score=s) for n, s in scores]
 
-    # ASR：先重采样到 16kHz（前端 AudioWorklet 已 16k，则是 no-op）
-    wav_t = torch.from_numpy(pcm.copy())
-    if sample_rate != 16000:
-        wav_t = torchaudio.functional.resample(wav_t, sample_rate, 16000)
-    pcm_16k = wav_t.numpy()
-    hw = (hotword or _asr_hotword_env or "").strip() or None
-    text_raw = asr_engine.transcribe_chunk(pcm_16k, sid, is_final=is_final, hotword=hw)
+    hw = ((hotword or _asr_hotword_env).strip() or None) if asr_engine.supports_hotwords else None
+    text_raw = ""
+    if pcm_16k is not None:
+        text_raw = await asr_engine.transcribe_segment(pcm_16k, sid, is_final=is_final, hotword=hw)
     if text_raw.strip():
         logger.info(
             "ASR [%s] speaker=%s score=%.3f hotword=%s text=%s",
@@ -1057,9 +1090,10 @@ async def recognize_pcm(
             start_ms=start_ms,
             end_ms=end_ms,
             duration_sec=duration_sec,
+            merge_adjacent=not asr_engine.independent_segments,
         )
         await emit_event(
-            "asr_final" if is_final else "asr_interim",
+            "asr_final" if is_final or asr_engine.independent_segments else "asr_interim",
             session_id=sid,
             payload={
                 "speaker": spk or "未知说话人",
@@ -1096,9 +1130,11 @@ async def asr_reset(session_id: str = "default"):
     白名单生命周期跟随 ``session_manager.stop`` 或 ``/api/meeting/sessions/stop``。
     """
     sid = _normalize_session_id(session_id)
-    await asr_stream_pool.close_session(sid)
-    asr_engine.reset_session(sid)
-    transcript_buffer.clear(sid)
+    async with _ordered_segments(sid):
+        if asr_stream_pool is not None:
+            await asr_stream_pool.close_session(sid)
+        asr_engine.reset_session(sid)
+        transcript_buffer.clear(sid)
     dialogue_manager.stop(sid)
     dialogue_manager.stop(f"wake_{sid}")
     _assistant_history_clear_session_ids(
@@ -1643,8 +1679,8 @@ def _build_transcript_txt(items: List[Dict[str, Any]]) -> str:
         return "(无转录内容)\n"
     lines: List[str] = []
     for it in items:
-        start_ms = it.get("start_ms") or 0
-        ts = _fmt_mmss(start_ms / 1000.0) if start_ms else "--:--"
+        start_ms = it.get("start_ms")
+        ts = _fmt_mmss(start_ms / 1000.0) if start_ms is not None else "--:--"
         who = it.get("who") or it.get("speaker") or "未知"
         text = (it.get("text") or "").strip()
         if not text:
@@ -1911,12 +1947,15 @@ def start_meeting_session(req: SessionStartRequest):
 
 
 @app.post("/api/meeting/sessions/stop")
-def stop_meeting_session(req: SessionStopRequest):
+async def stop_meeting_session(req: SessionStopRequest):
     sid = _normalize_session_id(req.session_id)
     if sid == "default":
         raise HTTPException(400, "session_id 不能为空或 default")
-    asr_engine.reset_session(sid)
-    transcript_buffer.clear(sid)
+    async with _ordered_segments(sid):
+        if asr_stream_pool is not None:
+            await asr_stream_pool.close_session(sid)
+        asr_engine.reset_session(sid)
+        transcript_buffer.clear(sid)
     dialogue_manager.stop(sid)
     dialogue_manager.stop(f"wake_{sid}")
     _assistant_history_clear_session_ids(

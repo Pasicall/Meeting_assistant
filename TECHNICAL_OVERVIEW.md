@@ -5,7 +5,7 @@
 **EchoPass** 是一个面向会议场景的实时语音会议助手，目标是把以下能力串成一个可直接运行的端到端系统：
 
 - 声纹注册与说话人识别（CAM++，源自 3D-Speaker）
-- 实时语音转写（火山引擎云端流式 ASR / openspeech v2 WebSocket，支持热词偏置）
+- 语音转写（默认 SenseVoice 本地分段转写，可选支持热词的火山引擎云端 ASR）
 - 可选的 ASR 文本 LLM 纠错
 - 会议纪要自动生成（LLM 结构化输出 + 规则兜底）
 - 唤醒词触发的语音助手（FunASR CTC-KWS，默认不启用，见 `kws.enabled`）
@@ -21,7 +21,7 @@
 - 前端用 RMS 阈值做简单 VAD 切句
 - 每段语音发送到后端做：
   - 说话人识别
-  - 火山引擎云端 ASR 转写
+  - SenseVoice 本地转写或火山引擎云端转写
   - 可选 LLM 纠错
 - 前端以“说话人气泡”形式实时展示
 
@@ -86,7 +86,7 @@ EchoPass/
 │   └── migrations/
 │       └── 001_rename_speaker_demo_enrollments.sql
 ├── ssl/                          # 自签 HTTPS 证书
-├── pretrained/                   # CAM++ 权重缓存
+├── pretrained/                   # CAM++ 与 SenseVoice 本地权重
 ├── Dockerfile                    # Docker 镜像构建
 └── echopass/                     # Python 包
     ├── __init__.py
@@ -95,6 +95,7 @@ EchoPass/
     ├── engine.py                 # 声纹、ASR、LLM纠错、KWS 核心引擎
     ├── audio_features.py         # 最小化 FBank 特征提取
     ├── campplus_model.py         # 最小化 CAM++ 模型定义（源自 3D-Speaker）
+    ├── sensevoice.py             # SenseVoice 本地分段转写
     ├── volc_asr.py               # 火山 v2 通用流式 ASR 客户端
     ├── volc_bigmodel_asr.py      # 火山 v3 大模型 ASR 客户端（豆包 2.0）
     ├── volc_bidirectional_tts.py # 火山双向流式 TTS V3 客户端
@@ -137,7 +138,7 @@ FastAPI (app.py)
   └─ MeetingSummarizer
         │
         ├─ CAM++ Speaker Engine
-        ├─ Volcengine Cloud ASR (WebSocket)
+        ├─ SenseVoice / Volcengine ASR
         ├─ FunASR KWS
         ├─ OpenAI-compatible LLM
         ├─ Volcengine bidirectional streaming TTS（默认）
@@ -158,7 +159,7 @@ FastAPI (app.py)
 主要全局对象：
 
 - `engine`: `CamPlusSpeakerEngine` — 声纹注册与识别
-- `asr_engine`: `StreamingASREngine` — 火山云端流式 ASR
+- `asr_engine` 根据 `asr.provider` 使用 `SenseVoiceASREngine` 或 `StreamingASREngine`。
 - `llm_corrector`: `LLMCorrector` — ASR 文本 LLM 纠错
 - `llm_chat`: `LLMChatClient` — LLM 对话客户端
 - `kws_engine`: `KWSEngine` — 关键词唤醒
@@ -423,7 +424,7 @@ FastAPI (app.py)
    - 说话人 embedding 提取
    - gallery 相似度匹配
    - 音频重采样到 16k
-   - 火山云端 ASR 转写（WebSocket 单段会话）
+   - SenseVoice 本地转写，或通过单段 WebSocket 会话使用火山云端 ASR
    - 可选 LLM 纠错
    - 结果写入 `TranscriptBuffer`
    - 通过 WebSocket 发事件
@@ -548,8 +549,10 @@ FastAPI (app.py)
 
 | 环境变量 | YAML 路径 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `SPEAKER_VOLC_ASR_APPID` | `asr.volc.appid` | `""` | 火山 ASR AppID（**必配**） |
-| `SPEAKER_VOLC_ASR_TOKEN` | `asr.volc.token` | `""` | 火山 ASR Access Token（**必配**） |
+| `SPEAKER_ASR_PROVIDER` | `asr.provider` | 新配置为 `sensevoice` | 旧配置缺少此项时沿用 `volcengine` |
+| — | `asr.sensevoice.model_dir` | 模板为 `./pretrained/iic/SenseVoiceSmall` | 本地模型快照目录 |
+| `SPEAKER_VOLC_ASR_APPID` | `asr.volc.appid` | `""` | 选择火山 ASR 时填写 AppID |
+| `SPEAKER_VOLC_ASR_TOKEN` | `asr.volc.token` | `""` | 选择火山 ASR 时填写 Access Token |
 | `SPEAKER_VOLC_ASR_API` | `asr.volc.api` | `bigmodel` | ASR 版本：`bigmodel`（豆包2.0）或 `common`（通用版） |
 | `SPEAKER_VOLC_ASR_CLUSTER` | `asr.volc.cluster` | `volcengine_streaming_common` | 仅 common 版需要 |
 | `SPEAKER_VOLC_ASR_WS_URL` | `asr.volc.ws_url` | `bigmodel_async`（v3） | WebSocket 地址；留空即用默认 `.../sauc/bigmodel_async` |
@@ -651,7 +654,7 @@ FastAPI (app.py)
 
 ### 11.1 本地启动
 
-**各平台逐步说明以 [docs/LOCAL_QUICKSTART.md](docs/LOCAL_QUICKSTART.md) 为准**；此处为摘要。
+使用默认的 SenseVoice 后端时，首次启动前先下载本地模型权重。[各平台启动及权重下载步骤](docs/LOCAL_QUICKSTART.md)
 
 **macOS（推荐）**：Python **3.8** 与 `requirements.txt` 锁定一致，建议 Miniconda/Anaconda。
 
@@ -660,7 +663,7 @@ conda create -n echopass python=3.8 -y
 conda activate echopass
 cd /path/to/ECHOPASS
 ./scripts/first-run.sh              # macOS/Linux：装依赖、可选复制 prod.yaml、固定 modelscope
-# 编辑 config/prod.yaml（火山 ASR、LLM 等）
+# 按使用的功能编辑 config/prod.yaml
 export ECHOPASS_CONFIG=config/prod.yaml
 FORCE_ONLINE=1 ./scripts/run.sh     # 首次拉 CAM++（及 kws.enabled 时 KWS）等权重需联网
 ./scripts/run.sh                    # 之后日常

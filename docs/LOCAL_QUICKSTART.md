@@ -8,7 +8,8 @@
 
 - [macOS / Linux](#macos--linux统一流程)
 - [Windows](#windows推荐-conda)
-- [必配项小结](#必配项小结复制-prodyaml-后必改)
+- [使用 SenseVoice 本地转写](#使用-sensevoice-本地转写)
+- [必配项小结](#必配项小结)
 - [验证安装](#验证安装)
 - [故障排错](#故障排错)
 
@@ -41,17 +42,18 @@ python3.8 -m venv .venv && source .venv/bin/activate
 ./scripts/first-run.sh
 ```
 
-### 3. 填写 `config/prod.yaml`（必配密钥）
+### 3. 填写 `config/prod.yaml`
 
-若上一步已生成 `config/prod.yaml`，用编辑器打开并**至少**填好下表（与 [config/prod.yaml.example](../config/prod.yaml.example) 中 `☆` 一致）：
+用编辑器打开 `config/prod.yaml`，按使用的功能填写下表。新配置默认用 SenseVoice。启动前先[下载本地权重](#使用-sensevoice-本地转写)。使用火山云端 ASR 时，将 `asr.provider` 改为 `volcengine`。
 
 | 配置路径 | 说明 |
 | --- | --- |
-| `llm.api_url` | OpenAI 兼容 Chat Completions 地址，如 `https://api.xxx/v1/chat/completions` |
+| `llm.api_url` | 使用 LLM 功能时填写 OpenAI 兼容 Chat Completions 地址，如 `https://api.xxx/v1/chat/completions` |
 | `llm.api_key` | 该 LLM 的 API Key |
 | `llm.model` | 模型名，如 `qwen-plus`、`deepseek-chat` |
-| `asr.volc.appid` | 火山引擎 openspeech / ASR 项目 AppID |
-| `asr.volc.token` | 火山 ASR Access Token |
+| `asr.sensevoice.model_dir` | 使用 SenseVoice 时填写本地模型目录 |
+| `asr.volc.appid` | 使用火山 ASR 时填写项目 AppID |
+| `asr.volc.token` | 使用火山 ASR 时填写 Access Token |
 
 **常用可选**：`asr.volc.api`（`bigmodel` / `common`）、`tts.*`（播报）、`speaker.pg_dsn`（声纹落库）、`kws.enabled: true`（本地「小云小云」唤醒，会多下 KWS 模型）。
 
@@ -97,7 +99,7 @@ cd C:\path\to\ECHOPASS
 
 ### 3. 配置
 
-用编辑器打开 `config\prod.yaml`，**必配项与上表相同**（`llm.*`、`asr.volc.appid` / `token`）。
+用编辑器打开 `config\prod.yaml`，按上表和所选 ASR 后端配置。使用 SenseVoice 时，先[下载本地权重](#使用-sensevoice-本地转写)。
 
 ### 4. 启动
 
@@ -118,12 +120,52 @@ $env:FORCE_ONLINE = "1"
 
 ---
 
-## 必配项小结（复制 `prod.yaml` 后必改）
+## 使用 SenseVoice 本地转写
 
-1. `llm.api_url`、`llm.api_key`、`llm.model`  
-2. `asr.volc.appid`、`asr.volc.token`  
+在仓库根目录激活项目的 Conda 环境。SenseVoiceSmall 使用现有的 FunASR 1.3.1，在 EchoPass 进程内用 CPU 推理。第一次需要联网获取[官方模型快照](https://modelscope.cn/models/iic/SenseVoiceSmall)。
 
-其余按业务再开：TTS、`kws.enabled`、声纹库等，见 [config/prod.yaml.example](../config/prod.yaml.example)。
+### 1. 下载权重
+
+```bash
+python -c "from modelscope.hub.snapshot_download import snapshot_download; print(snapshot_download('iic/SenseVoiceSmall', revision='master', cache_dir='pretrained'))"
+```
+
+模型目录应包含 `model.pt`、`config.yaml` 和快照中的其他文件。默认保存到 `pretrained/iic/SenseVoiceSmall`。若下载到其他位置，在 `config/prod.yaml` 的现有 `asr` 节点更新 `model_dir`。
+
+```yaml
+asr:
+  provider: sensevoice
+  sensevoice:
+    model_dir: "./pretrained/iic/SenseVoiceSmall"
+    language: "zh"
+    use_itn: true
+```
+
+相对路径以仓库根目录为基准。`language` 支持 `zh`、`yue`、`en`、`ja`、`ko` 和 `auto`，`use_itn` 控制数字和日期等文本规范化。
+
+### 2. 启动并验证
+
+```bash
+./scripts/run.sh
+```
+
+Windows 使用 `.\scripts\run.ps1`。首次下载 CAM++ 时按上文开启 `FORCE_ONLINE`。预加载开启时，访问 `https://127.0.0.1:8765/api/health` 应看到 `asr_provider="sensevoice"`、`asr_ready=true`、`asr_streaming=false`、`asr_ws_url=""` 和 `asr_hotwords=false`。如果启动脚本报告 HTTP，使用 `http://127.0.0.1:8765/api/health`。若关闭 `preload_models`，收到第一段有效音频后才加载。加载失败时检查服务日志，修复本地模型目录后重启。
+
+打开网页设置，检查「SenseVoice · 分段转写」。开始录音后说一句并停顿，再说一句后立即停止，检查字幕、尾段和 ZIP 中的录音及转录时间。浏览器按 VAD 配置切段，单段最多 30 秒。每个进程同时推理 1 段，允许 1 段等待。模型未就绪或队列满时返回 503，PCM 无效或超长时返回 400，推理异常时返回 500。失败片段的时间和原因会显示在页面上，对应音频仍保存在会议录音中。
+
+准备好模型后，可断网重启并重复录音检查。若要让纪要、纠错、助手和语音合成也在本地处理，检查各自的服务配置。
+
+### 3. 可选的火山引擎转写
+
+先结束会议，在 `config/prod.yaml` 中设置 `asr.provider: volcengine` 并填好 `asr.volc` 凭据，再重启。`SPEAKER_ASR_PROVIDER` 的优先级高于 YAML。`bigmodel` 且 `asr.volc.streaming: true` 时使用云端流式字幕。`common` 或关闭 streaming 时使用浏览器分段录音。
+
+---
+
+## 必配项小结
+
+- SenseVoice 使用 `asr.sensevoice.model_dir` 指定本地权重目录。选择火山 ASR 时填写 `asr.volc.appid` 和 `asr.volc.token`。
+- 使用 LLM 纠错、纪要或助手时，按需填写 `llm.api_url`、`llm.api_key` 和 `llm.model`。若要求会议数据留在本机，也要检查这些功能及 TTS 的服务地址。
+- 火山 TTS 可独立配置 `tts.volc.appid` 和 `tts.volc.access_key`，也可沿用现有火山 ASR 凭据。
 
 ---
 
@@ -152,7 +194,7 @@ $env:FORCE_ONLINE = "1"
 
 **启动时报火山 ASR 凭据未配置？**
 
-在 `config/prod.yaml` 填写 `asr.volc.appid` 和 `asr.volc.token` 后重启。
+使用火山后端时，在 `config/prod.yaml` 填写 `asr.volc.appid` 和 `asr.volc.token` 后重启。使用本地后端时，核对 `asr.provider` 和 `SPEAKER_ASR_PROVIDER` 的实际取值。
 
 ### 运行时问题
 

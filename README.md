@@ -1,4 +1,4 @@
-# EchoPass
+# Meeting_assistant
 
 **自部署的实时语音会议助手** — 浏览器录音，自动转写、识别说话人、生成 AI 纪要和章节，支持语音唤醒与会中问答。
 
@@ -26,7 +26,7 @@
 
 | 能力 | 说明 |
 |------|------|
-| 🎙️ **实时转写** | 火山引擎云端流式 ASR，支持热词偏置，可选 LLM 纠错 |
+| 🎙️ **语音转写** | 默认用 SenseVoice 本地分段转写，可选火山引擎云端 ASR（支持流式与热词）和 LLM 纠错 |
 | 👤 **说话人识别** | CAM++ 声纹模型，支持内存/PostgreSQL 两种存储模式 |
 | 📋 **AI 纪要** | LLM 生成模块化报告（背景、议题、决议、待办），失败自动回退规则摘要 |
 | 📖 **智能章节** | 按话题自动切分会议，生成标题与摘要，支持后处理去重合并 |
@@ -46,7 +46,8 @@ EchoPass/
 ├── echopass/                    # Python 主包
 │   ├── app.py                   # FastAPI 入口，全部 HTTP/WS API
 │   ├── config.py                # 统一配置中心（环境变量 > YAML > 默认值）
-│   ├── engine.py                # CAM++ 声纹 / 火山 ASR / LLM 纠错 / KWS 引擎
+│   ├── engine.py                # CAM++ 声纹 / ASR 后端选择 / LLM 纠错 / KWS 引擎
+│   ├── sensevoice.py            # SenseVoice 本地分段转写
 │   ├── campplus_model.py        # CAM++ 神经网络定义
 │   ├── audio_features.py        # Kaldi 风格 FBank 特征提取
 │   ├── volc_asr.py              # 火山 v2 通用 ASR 客户端
@@ -88,11 +89,11 @@ EchoPass/
 
 ```mermaid
 flowchart TB
-    A[🎤 浏览器麦克风] --> B{asr.volc.streaming?}
-    B -->|true 推荐| C["WS /ws/asr<br/>持续送 PCM"]
-    B -->|false 兼容| D["POST /api/recognize_pcm<br/>(前端 VAD 切段)"]
+    A[🎤 浏览器麦克风] --> B{会议转写模式}
+    B -->|火山流式| C["WS /ws/asr<br/>持续送 PCM"]
+    B -->|分段模式| D["POST /api/recognize_pcm<br/>(前端 VAD 切段)"]
     C --> E["火山 bigmodel_async<br/>云端 VAD 判句"]
-    D --> F["火山 ASR 短会话<br/>(每段独立 WS)"]
+    D --> F["SenseVoice 本地推理<br/>或火山 ASR 短会话"]
     C --> G["CAM++ 声纹提取<br/>→ 说话人识别"]
     D --> G
     E --> H["可选 LLM 纠错"]
@@ -109,9 +110,9 @@ flowchart TB
 
 核心流程说明：
 
-1. **会议录音（推荐）**：`asr.volc.streaming: true` 时，前端经 **`/ws/asr`** 持续送 16kHz PCM，由火山 **`bigmodel_async`** 云端 VAD（`enable_nonstream` + `end_window_size`）产出 definite utterances；句级结果经 **`/ws/control`** 推送 `asr_interim` / `asr_final`
-2. **兼容模式**：`streaming: false` 时仍用前端 RMS VAD 切段，每段 **`POST /api/recognize_pcm`**
-3. **每句/每段音频** 在后端并行声纹识别（CAM++）与转写缓冲写入；同一说话人连续发言自动去重合并
+1. **火山流式模式**：`asr.volc.api: bigmodel` 且 `asr.volc.streaming: true` 时，前端经 **`/ws/asr`** 持续送 16kHz PCM，由火山云端 VAD 判句。句级结果经 **`/ws/control`** 推送 `asr_interim` / `asr_final`
+2. **分段模式**：使用 SenseVoice、火山 `common` 或关闭火山 streaming 时，前端按停顿和最大片段时长切段，每段调用 **`POST /api/recognize_pcm`**
+3. **每句或每段音频** 经 CAM++ 声纹识别后写入转写缓冲，保留相对会议开始的时间。SenseVoice 每段保留一条最终转录
 4. **会议纪要** 由 LLM 根据转录缓存生成模块化 JSON；**AI 章节**按话题切分；**会中助手**支持「小云小云」唤醒问答
 
 ---
@@ -122,8 +123,8 @@ flowchart TB
 
 - **Python 3.8**（必须是 3.8，高版本有兼容性问题）
 - 推荐使用 **Miniconda/Anaconda** 管理 Python 环境
-- **火山引擎 ASR** 账号（获取 AppID 和 Access Token）
-- **LLM API**（任意兼容 OpenAI 格式的服务，如 DeepSeek、Qwen、GLM 等）
+- **ASR 模型**，按指南下载 [SenseVoice 本地权重](docs/LOCAL_QUICKSTART.md#使用-sensevoice-本地转写)，或配置火山引擎账号。
+- **LLM API**，用于纠错、纪要和助手（兼容 OpenAI 格式，如 DeepSeek、Qwen、GLM 等）
 
 ### 步骤 1：创建环境
 
@@ -144,7 +145,7 @@ cd /path/to/ECHOPASS
 
 ### 步骤 3：填写配置
 
-编辑 `config/prod.yaml`，**至少** 填好以下几项：
+新配置模板默认启用 SenseVoice。启动前先下载权重，再核对 `config/prod.yaml` 中的模型目录。使用纪要或会中助手时填写 `llm` 配置。[SenseVoice 权重下载指南](docs/LOCAL_QUICKSTART.md#使用-sensevoice-本地转写)
 
 ```yaml
 llm:
@@ -153,9 +154,9 @@ llm:
   model: "deepseek-chat"                                     # 模型名称
 
 asr:
-  volc:
-    appid: "1234567890"     # 火山引擎 ASR AppID
-    token: "xxxxxxxxxx"     # 火山引擎 ASR Access Token
+  provider: sensevoice
+  sensevoice:
+    model_dir: "./pretrained/iic/SenseVoiceSmall"
 ```
 
 ### 步骤 4：启动服务
@@ -193,8 +194,10 @@ FORCE_ONLINE=1 ./scripts/run.sh
 | `llm.api_url` | `SPEAKER_LLM_API_URL` | OpenAI 兼容 Chat API 地址 |
 | `llm.api_key` | `SPEAKER_LLM_API_KEY` | API Key |
 | `llm.model` | `SPEAKER_LLM_MODEL` | 模型名称 |
-| `asr.volc.appid` | `SPEAKER_VOLC_ASR_APPID` | 火山 ASR AppID |
-| `asr.volc.token` | `SPEAKER_VOLC_ASR_TOKEN` | 火山 ASR Access Token |
+| `asr.provider` | `SPEAKER_ASR_PROVIDER` | 新配置默认选 `sensevoice`，也可选 `volcengine`，重启生效 |
+| `asr.sensevoice.model_dir` | — | 使用 SenseVoice 时的本地模型目录 |
+| `asr.volc.appid` | `SPEAKER_VOLC_ASR_APPID` | 选择火山 ASR 时填写 AppID |
+| `asr.volc.token` | `SPEAKER_VOLC_ASR_TOKEN` | 选择火山 ASR 时填写 Access Token |
 
 ### 常用可选配置
 
@@ -210,7 +213,7 @@ FORCE_ONLINE=1 ./scripts/run.sh
 | `asr.volc.streaming` | `true` 时会议录音走 `/ws/asr` + 火山云端 VAD（推荐） |
 | `asr.volc.enable_nonstream` | 流式模式下须 `true`，配合 `end_window_size` 云端判句 |
 | `asr.volc.end_window_size` | 静音判句窗口（ms），默认 800 |
-| `meeting.vad.*` | 仅 `streaming: false` 时前端 VAD 默认；流式模式下由 `/api/health` 下发但会议录音不用 |
+| `meeting.vad.*` | 用于 SenseVoice 和火山分段模式的浏览器切段设置 |
 | `asr.max_concurrent` | 并发 ASR 连接上限（默认 32） |
 | `preload_models: false` | 关闭启动时模型预加载（加快调试重启速度） |
 
@@ -246,6 +249,7 @@ Docker 镜像特点：
 - 强制锁定 `modelscope==1.10.0` 解决 Py3.8 兼容问题
 - 自动生成备用自签证书，确保首次容器启动即可 HTTPS
 - 建议将 `.cache` 和 `pretrained` 挂载到宿主机，避免每次重建容器重新下载模型
+- 按上面的挂载命令部署 SenseVoice 时，将完整模型快照放入宿主机的 `.docker_data/pretrained/iic/SenseVoiceSmall`。
 
 ---
 
@@ -256,7 +260,7 @@ Docker 镜像特点：
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | `GET` | `/api/health` | 健康检查（模型状态、已注册说话人数） |
-| `POST` | `/api/recognize_pcm` | **核心** — 说话人识别 + ASR 转写（每 2.5s 调用） |
+| `POST` | `/api/recognize_pcm` | 分段模式下对每段录音进行说话人识别和转写 |
 | `POST` | `/api/enroll` | 注册说话人声纹 |
 | `GET` | `/api/speakers` | 列出已注册说话人 |
 | `DELETE` | `/api/speakers/{name}` | 删除说话人 |

@@ -49,15 +49,20 @@ llm:
   asr_correction: false
 
 asr:
+  provider: "sensevoice"        # sensevoice | volcengine，可用 SPEAKER_ASR_PROVIDER 覆盖
   hotword: ""
   funasr_base: ""
   # 进程内同时进行中的火山 ASR WebSocket 上限；多场会议并行时每场可各占 1 槽位。
   # 0 = 不限制（易把出口带宽/火山侧连接打满，不推荐生产）
   max_concurrent: 32
+  sensevoice:
+    model_dir: "./pretrained/iic/SenseVoiceSmall"  # 完整模型快照；相对路径以仓库根目录为基准
+    language: "zh"                # zh | yue | en | ja | ko | auto
+    use_itn: true                 # 数字、日期等文本规范化
   volc:
     api: "bigmodel"
-    appid: ""                  # ☆ 火山 ASR AppID
-    token: ""                  # ☆ 火山 ASR Access Token
+    appid: ""                  # ☆ 使用火山 ASR 时填写 AppID
+    token: ""                  # ☆ 使用火山 ASR 时填写 Access Token
     cluster: "volcengine_streaming_common"
     ws_url: ""
     resource_id: ""
