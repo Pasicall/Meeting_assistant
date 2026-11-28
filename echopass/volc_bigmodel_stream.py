@@ -31,7 +31,7 @@ from echopass.volc_bigmodel_asr import (
 logger = logging.getLogger("echopass.volc_bigmodel_stream")
 
 OnPartialCb = Callable[[str, dict], Awaitable[None]]
-OnSentenceCb = Callable[[dict, np.ndarray], Awaitable[None]]
+OnSentenceCb = Callable[[dict, Optional[np.ndarray]], Awaitable[None]]
 
 
 def _pack_first_frame(seq: int, payload: dict) -> bytes:
@@ -119,6 +119,7 @@ class VolcBigmodelStreamingSession:
         self._stopping = False
         self._last_partial = ""
 
+        self._retain_pcm = True
         self._pcm_chunks: List[np.ndarray] = []
         self._pcm_total_samples = 0
         self._seen_utterance_keys: set[str] = set()
@@ -136,9 +137,11 @@ class VolcBigmodelStreamingSession:
         *,
         on_partial: Optional[OnPartialCb] = None,
         on_sentence: Optional[OnSentenceCb] = None,
+        retain_pcm: bool = True,
     ) -> None:
         self._on_partial = on_partial
         self._on_sentence = on_sentence
+        self._retain_pcm = retain_pcm
 
     def _auth_headers(self) -> Dict[str, str]:
         return {
@@ -193,7 +196,8 @@ class VolcBigmodelStreamingSession:
         arr = np.asarray(pcm_16k, dtype=np.float32).reshape(-1)
         if arr.size == 0:
             return
-        self._pcm_chunks.append(arr.copy())
+        if self._retain_pcm:
+            self._pcm_chunks.append(arr.copy())
         self._pcm_total_samples += int(arr.size)
 
         audio_bytes = _float32_to_pcm16_bytes(arr)
@@ -352,14 +356,20 @@ class VolcBigmodelStreamingSession:
                         has_finalized=bool(self._seen_utterance_keys),
                     )
                 )
-                if partial_text != self._last_partial and self._on_partial is not None:
+                finalized_before = len(self._seen_utterance_keys)
+                await self._handle_utterances(payload_msg)
+                finalized = len(self._seen_utterance_keys) != finalized_before
+                if (partial_text != self._last_partial or finalized) and self._on_partial is not None:
                     self._last_partial = partial_text
+                    partial = next(
+                        (item for item in self._extract_utterances(payload_msg)
+                         if not item.get("definite") and item.get("text")), {},
+                    )
+                    partial_start = partial.get("start_time", partial.get("start_ms"))
                     await self._on_partial(
                         partial_text,
-                        {"text": partial_text, "payload": payload_msg},
+                        {"text": partial_text, "partial_start_ms": partial_start, "payload": payload_msg},
                     )
-
-                await self._handle_utterances(payload_msg)
 
                 if parsed.get("is_last"):
                     break
@@ -386,16 +396,17 @@ class VolcBigmodelStreamingSession:
 
             start_ms = int(item.get("start_time") or item.get("start_ms") or 0)
             end_ms = int(item.get("end_time") or item.get("end_ms") or 0)
-            pcm_slice = self.slice_pcm_ms(start_ms, end_ms)
-            min_samples = _min_speaker_samples()
-            if pcm_slice.size < min_samples:
-                pcm_slice = self.slice_recent_pcm(3.0)
-                if start_ms <= 0 and end_ms > start_ms:
-                    start_ms = max(0, end_ms - int(pcm_slice.size / 16))
+            if end_ms <= start_ms:
+                end_ms = max(start_ms, self._pcm_total_samples // 16)
+            pcm_slice = None
+            if self._retain_pcm:
+                pcm_slice = self.slice_pcm_ms(start_ms, end_ms)
+                if pcm_slice.size < _min_speaker_samples():
+                    pcm_slice = self.slice_recent_pcm(3.0)
 
             meta = dict(item)
             meta["start_ms"] = start_ms
-            meta["end_ms"] = end_ms if end_ms > start_ms else start_ms + int(pcm_slice.size / 16)
+            meta["end_ms"] = end_ms
             meta["text"] = text
             meta["payload"] = payload_msg
             await self._on_sentence(meta, pcm_slice)

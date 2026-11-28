@@ -1,11 +1,26 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+import socket
+import urllib.error
 from typing import Any, Dict, List, Optional
 
+from echopass.agent.llm_client import ChatCompletionTruncated
 from echopass.config import cfg
-from echopass.meeting.transcript_buffer import TranscriptItem
+from echopass.meeting.transcript_buffer import TranscriptItem, format_utterance
+
+logger = logging.getLogger(__name__)
+
+
+def _list_items(value: Any) -> List[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _text_items(value: Any) -> List[str]:
+    items = [value] if isinstance(value, str) else _list_items(value)
+    return [item.strip() for item in items if isinstance(item, str) and item.strip()]
 
 
 def _fmt_mmss(ms: int) -> str:
@@ -19,6 +34,10 @@ def _fmt_mmss(ms: int) -> str:
         h, m = divmod(m, 60)
         return f"{h:d}:{m:02d}:{s:02d}"
     return f"{m:02d}:{s:02d}"
+
+
+class AnalysisUnavailable(Exception):
+    """The configured model did not return a usable analysis."""
 
 
 class MeetingSummarizer:
@@ -41,14 +60,17 @@ class MeetingSummarizer:
     # 模块化纪要的合法 type（前端用来选渲染分支）
     _MODULE_TYPES = {"bullets", "table", "actions", "callout"}
     _MAX_MODULES = 12
+    _SUMMARY_MAX_TOKENS = 4096
 
-    async def summarize(self, items: List[TranscriptItem], title: str = "会议纪要") -> Dict:
+    async def summarize(self, items: List[TranscriptItem], title: str = "会议纪要", *, allow_fallback: bool = True) -> Dict:
         if not items:
             return self._empty_payload(title)
         if self._llm:
-            payload = await self._summarize_with_llm(items, title)
-            if payload:
-                return payload
+            try:
+                return await self._summarize_with_llm(items, title)
+            except AnalysisUnavailable:
+                if not allow_fallback:
+                    raise
         return self._fallback_summary(items, title)
 
     @staticmethod
@@ -64,9 +86,9 @@ class MeetingSummarizer:
             "risks": [],
         }
 
-    async def _summarize_with_llm(self, items: List[TranscriptItem], title: str) -> Optional[Dict]:
+    async def _summarize_with_llm(self, items: List[TranscriptItem], title: str) -> Dict:
         # 与 chapters() 类似，软截断，避免超长 prompt
-        lines = [f"[{x.speaker}] {x.text}" for x in items[-100:]]
+        lines = [format_utterance(x.speaker, x.text) for x in items[-100:]]
         prompt = (
             "请将以下会议转录整理为【模块化报告式 JSON】，严格按下面 schema 输出，不要任何解释文字。\n\n"
             "顶层字段：\n"
@@ -75,10 +97,7 @@ class MeetingSummarizer:
             "  - background: 字符串，【会议背景】2~5 句中文。应归纳：开会的动因/业务场景、要解决的问题、"
             "主要参与方或产品范围、若转录中未说明则可合理推断但勿编造具体数字合同名称。\n"
             "  - modules: 数组，每项是一个【编号模块卡片】\n"
-            "  - key_points / decisions / action_items / risks: 旧字段（可派生自 modules，便于兼容）\n"
-            "    其中 action_items 表示【待办事项】，必须与 modules 里 type=actions 的待办保持一致或为其子集；\n"
-            "    每一项为 {task, owner, due_date}，task 用动词开头、可执行、可跟踪；\n"
-            "    owner/due_date 在转录未提及时可留空串，不要写「待定」「TBD」敷衍。\n\n"
+            "  - 要点、决议、待办和风险写在相应模块中。负责人或截止日期未提及可留空。\n\n"
             "module 字段：\n"
             "  - no: 两位数字符串，例如 \"01\"、\"02\"，从 01 递增\n"
             "  - title: 5~12 字模块名，例如 \"会议背景\"、\"核心议题\"、\"待办与负责人\"\n"
@@ -89,7 +108,7 @@ class MeetingSummarizer:
             "    * table:   columns=[...], rows=[[...],...]\n"
             "    * actions: items=[{task:'<可执行待办，动词开头>', owner:'<负责人，可空>', due:'<截止，可空>'}]\n"
             "    * callout: items=['<结论/共识/风险>']\n\n"
-            "【建议】模块组织（3~8 个为宜，可增减；无内容则省略该模块）：\n"
+            "【建议】按需组织 3~6 个模块，各模块简洁表述：\n"
             "  - 若 background 已写全，可不再单独用模块重复「会议背景」；需要时可用 bullets 写「背景要点」。\n"
             "  01 核心议题（bullets）\n"
             "  02 关键讨论与分歧（bullets 或 table）\n"
@@ -102,7 +121,7 @@ class MeetingSummarizer:
             "  - 所有字符串使用中文，不要出现 \"TODO\"、\"待补充\" 这类无信息占位。\n"
             "  - 没有内容的模块直接省略，不要返回空 items；background 在完全无信息时可为空串 "
             "（尽量根据转写作合理归纳）。\n"
-            "  - key_points/decisions/action_items/risks 四字段必须返回；若与 modules 重复，以结构化 modules 为准抽取。\n\n"
+            "  - 无需输出 modules 以外的重复字段。\n\n"
             f"会议标题建议：{title}\n"
             "转录如下：\n"
             + "\n".join(lines)
@@ -114,33 +133,46 @@ class MeetingSummarizer:
                     "你是专业会议纪要助手，负责归纳会议背景、讨论要点、决议与可执行待办；"
                     "待办要具体、可跟踪。只输出一个 JSON 对象，不要其他文字。"
                 ),
+                max_tokens=self._SUMMARY_MAX_TOKENS,
+                require_complete=True,
             )
-        except Exception:
-            return None
+        except ChatCompletionTruncated as exc:
+            logger.warning("纪要输出达到 token 上限 max_tokens=%d", self._SUMMARY_MAX_TOKENS)
+            raise AnalysisUnavailable("模型输出达到长度上限，纪要未生成完整") from exc
+        except Exception as exc:
+            cause = exc.__cause__ or exc
+            reason = getattr(cause, "reason", cause)
+            if isinstance(reason, (TimeoutError, socket.timeout)):
+                message = "纪要请求超时，请稍后重试"
+            elif isinstance(cause, urllib.error.HTTPError):
+                message = f"纪要服务请求失败（HTTP {cause.code}），请稍后重试"
+            else:
+                message = "纪要服务请求失败，请稍后重试"
+            logger.warning("纪要请求失败 type=%s status=%s", type(cause).__name__, getattr(cause, "code", None))
+            raise AnalysisUnavailable(message) from exc
 
+        if not text:
+            logger.warning("模型返回空纪要")
+            raise AnalysisUnavailable("模型返回了空纪要，请重试")
         parsed = self._parse_summary_json(text)
-        if not parsed:
-            return None
-        return self._normalize_payload(parsed, title)
+        if parsed is None:
+            logger.warning("纪要 JSON 无法解析 chars=%d", len(text))
+            raise AnalysisUnavailable("模型返回的纪要格式无效，请重试")
+        payload = self._normalize_payload(parsed, title)
+        if not any(payload[field] for field in payload if field != "title"):
+            logger.warning("模型未返回有效的纪要正文")
+            raise AnalysisUnavailable("模型未返回有效的纪要正文，请重试")
+        return payload
 
     @staticmethod
     def _parse_summary_json(text: str) -> Optional[Dict]:
         """容忍 LLM 返回带 ```json ... ``` 包裹或前后多余文字的情况。"""
-        if not text:
-            return None
-        for attempt in (text, text.strip()):
-            try:
-                obj = json.loads(attempt)
-            except Exception:
-                obj = None
-            if isinstance(obj, dict):
-                return obj
-        m = re.search(r"\{[\s\S]*\}", text)
-        if not m:
+        start = text.find("{")
+        if start < 0:
             return None
         try:
-            obj = json.loads(m.group(0))
-        except Exception:
+            obj, _ = json.JSONDecoder().raw_decode(text, start)
+        except json.JSONDecodeError:
             return None
         return obj if isinstance(obj, dict) else None
 
@@ -150,10 +182,10 @@ class MeetingSummarizer:
             "summary": str(parsed.get("summary") or "").strip(),
             "background": str(parsed.get("background") or parsed.get("meeting_background") or "").strip(),
             "modules": self._normalize_modules(parsed.get("modules")),
-            "key_points": [str(x) for x in (parsed.get("key_points") or []) if x],
-            "decisions": [str(x) for x in (parsed.get("decisions") or []) if x],
+            "key_points": _text_items(parsed.get("key_points")),
+            "decisions": _text_items(parsed.get("decisions")),
             "action_items": self._normalize_actions(parsed.get("action_items")),
-            "risks": [str(x) for x in (parsed.get("risks") or []) if x],
+            "risks": _text_items(parsed.get("risks")),
         }
         # 旧字段缺失时尝试从 modules 派生，保证 ZIP 导出/旧 UI 不空
         self._derive_legacy_fields(out)
@@ -177,7 +209,7 @@ class MeetingSummarizer:
             }
             if mtype == "bullets":
                 items = []
-                for it in (m.get("items") or []):
+                for it in _list_items(m.get("items")):
                     if isinstance(it, dict):
                         label = str(it.get("label") or "").strip()
                         desc = str(it.get("desc") or "").strip()
@@ -190,9 +222,9 @@ class MeetingSummarizer:
                     continue
                 mod["items"] = items
             elif mtype == "table":
-                cols = [str(c) for c in (m.get("columns") or []) if str(c).strip()]
+                cols = [str(c) for c in _list_items(m.get("columns")) if str(c).strip()]
                 rows = []
-                for r in (m.get("rows") or []):
+                for r in _list_items(m.get("rows")):
                     if isinstance(r, list):
                         rows.append([str(x) for x in r])
                 if not cols or not rows:
@@ -203,7 +235,7 @@ class MeetingSummarizer:
                 mod["rows"] = rows
             elif mtype == "actions":
                 items = []
-                for it in (m.get("items") or []):
+                for it in _list_items(m.get("items")):
                     if not isinstance(it, dict):
                         continue
                     task = str(it.get("task") or "").strip()
@@ -218,7 +250,7 @@ class MeetingSummarizer:
                     continue
                 mod["items"] = items
             elif mtype == "callout":
-                items = [str(x).strip() for x in (m.get("items") or []) if str(x).strip()]
+                items = _text_items(m.get("items"))
                 if not items:
                     continue
                 mod["items"] = items
@@ -286,7 +318,7 @@ class MeetingSummarizer:
         texts = [x.text for x in items if x.text]
         joined = " ".join(texts)
         summary = joined[:60] + ("…" if len(joined) > 60 else "")
-        key_points = [f"{x.speaker}：{x.text}" for x in items[-5:] if x.text]
+        key_points = [format_utterance(x.speaker, x.text) for x in items[-5:] if x.text]
         actions = self._extract_action_items(items)
         modules: List[Dict[str, Any]] = []
         if key_points:
@@ -327,7 +359,7 @@ class MeetingSummarizer:
     # 章节：基于 LLM 给出 "精炼标题 + 2-4 句摘要 + 起止时间" 的章节列表
     # -------------------------------------------------------------------
 
-    async def chapters(self, items: List[TranscriptItem]) -> List[Dict]:
+    async def chapters(self, items: List[TranscriptItem], *, allow_fallback: bool = True) -> List[Dict]:
         """返回 [{idx, start_ms, end_ms, title, summary, speakers, line_count}]。"""
         if not items:
             return []
@@ -335,6 +367,8 @@ class MeetingSummarizer:
             out = await self._chapters_with_llm(items)
             if out:
                 return self._postprocess_chapters(out)
+            if not allow_fallback:
+                raise AnalysisUnavailable("章节服务未返回可用结果，请重试")
         return self._postprocess_chapters(self._fallback_chapters(items))
 
     async def _chapters_with_llm(self, items: List[TranscriptItem]) -> Optional[List[Dict]]:
@@ -356,12 +390,11 @@ class MeetingSummarizer:
         numbered: List[str] = []
         for i, it in enumerate(window):
             ts = _fmt_mmss(it.start_ms or 0)
-            speaker = it.speaker or "未知"
             text = (it.text or "").replace("\n", " ").strip()
-            numbered.append(f"[{i}][{ts}][{speaker}] {text}")
+            numbered.append(f"[{i}][{ts}] {format_utterance(it.speaker, text)}")
 
         prompt = (
-            "以下是会议转录，每行格式为 [行号][mm:ss][说话人] 内容。\n"
+            "以下是会议转录，每行以 [行号][mm:ss] 开头，正文前可能有说话人姓名。\n"
             "请按话题变化切分章节（每章建议覆盖若干连续行，不要跳过或重叠），\n"
             "并为每章生成中文的【精炼标题】+【2-4 句话摘要】。\n"
             "严格只返回 JSON，格式如下：\n"
@@ -404,13 +437,7 @@ class MeetingSummarizer:
                 continue
             start_ms = int(seg[0].start_ms or 0)
             end_ms = int(max(x.end_ms or x.start_ms or 0 for x in seg))
-            speakers: List[str] = []
-            seen = set()
-            for x in seg:
-                sp = x.speaker or "未知"
-                if sp not in seen:
-                    seen.add(sp)
-                    speakers.append(sp)
+            speakers = list(dict.fromkeys(x.speaker for x in seg if x.speaker))
             title = str(ch.get("title") or "").strip() or self._first_n(seg[0].text, 16)
             summary = str(ch.get("summary") or "").strip()
             out.append({
@@ -536,13 +563,7 @@ class MeetingSummarizer:
         return out
 
     def _pack_fallback_chapter(self, seg: List[TranscriptItem], idx: int) -> Dict[str, Any]:
-        speakers: List[str] = []
-        seen = set()
-        for x in seg:
-            sp = x.speaker or "未知"
-            if sp not in seen:
-                seen.add(sp)
-                speakers.append(sp)
+        speakers = list(dict.fromkeys(x.speaker for x in seg if x.speaker))
         joined = "；".join(x.text for x in seg if x.text)
         return {
             "idx": idx,
@@ -565,5 +586,5 @@ class MeetingSummarizer:
         out = []
         for it in items:
             if any(k in it.text for k in marks):
-                out.append({"task": it.text, "owner": it.speaker, "due_date": ""})
+                out.append({"task": it.text, "owner": it.speaker or "", "due_date": ""})
         return out[:10]

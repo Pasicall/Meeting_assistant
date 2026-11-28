@@ -27,6 +27,7 @@ env/
 
 # 缓存 / 模型权重（体积巨大；运行时挂卷即可）
 pretrained/
+data/
 .cache/
 *.log
 .pytest_cache/

@@ -220,6 +220,10 @@ class CamPlusSpeakerEngine:
         model.eval()
         self._model = model
 
+    def prepare_model(self) -> None:
+        with self._lock:
+            self._ensure_model()
+
     def _prepare_wav(self, wav: torch.Tensor, sr: int) -> torch.Tensor:
         if sr != 16000:
             wav = torchaudio.functional.resample(wav, sr, 16000)

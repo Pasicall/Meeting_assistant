@@ -94,11 +94,11 @@ flowchart TB
     B -->|分段模式| D["POST /api/recognize_pcm<br/>(前端 VAD 切段)"]
     C --> E["火山 bigmodel_async<br/>云端 VAD 判句"]
     D --> F["SenseVoice 本地推理<br/>或火山 ASR 短会话"]
-    C --> G["CAM++ 声纹提取<br/>→ 说话人识别"]
-    D --> G
-    E --> H["可选 LLM 纠错"]
-    F --> H
-    G --> I[TranscriptBuffer<br/>转录缓冲]
+    E --> G{为该录音开启说话人识别}
+    F --> G
+    G -->|开启| P["CAM++ 声纹匹配"]
+    G -->|关闭| H["可选 LLM 纠错"]
+    P --> H
     H --> I
     I --> J["WS /ws/control<br/>asr_interim / asr_final"]
     I --> K["MeetingSummarizer<br/>纪要 / 章节"]
@@ -112,7 +112,7 @@ flowchart TB
 
 1. **火山流式模式**：`asr.volc.api: bigmodel` 且 `asr.volc.streaming: true` 时，前端经 **`/ws/asr`** 持续送 16kHz PCM，由火山云端 VAD 判句。句级结果经 **`/ws/control`** 推送 `asr_interim` / `asr_final`
 2. **分段模式**：使用 SenseVoice、火山 `common` 或关闭火山 streaming 时，前端按停顿和最大片段时长切段，每段调用 **`POST /api/recognize_pcm`**
-3. **每句或每段音频** 经 CAM++ 声纹识别后写入转写缓冲，保留相对会议开始的时间。SenseVoice 每段保留一条最终转录
+3. **每句或每段音频** 转写后保留相对录音开始的时间。需要姓名时，可在设置中为下一条录音开启 CAM++ 声纹匹配
 4. **会议纪要** 由 LLM 根据转录缓存生成模块化 JSON；**AI 章节**按话题切分；**会中助手**支持「小云小云」唤醒问答
 
 ---
@@ -161,17 +161,21 @@ asr:
 
 ### 步骤 4：启动服务
 
-**首次启动** 需要联网下载 CAM++ 模型权重（约 30 秒）：
+**需要下载本地模型时**，联网启动服务：
 
 ```bash
-FORCE_ONLINE=1 ./scripts/run.sh
+FORCE_ONLINE=1 ./start.sh
 ```
 
 **日常启动**（模型已缓存）：
 
 ```bash
-./scripts/run.sh
+./start.sh
 ```
+
+在 macOS 和 Linux 上，启动脚本会优先使用已激活的环境，也可以自动使用项目里的 `.venv`。
+
+声纹模型在注册或启用说话人识别时按需加载。新录音默认关闭声纹匹配。
 
 ### 步骤 5：打开浏览器
 
@@ -309,7 +313,7 @@ Docker 镜像特点：
 <details>
 <summary><b>首次启动很慢 / 卡住不动？</b></summary>
 
-首次需要从 ModelScope 下载 CAM++ 模型（约 50MB）。确保：
+首次下载本地 ASR、唤醒或声纹模型时，确保：
 1. 网络能访问 modelscope.cn
 2. 用 `FORCE_ONLINE=1 ./scripts/run.sh` 启动
 3. 之后日常启动会自动走离线缓存，速度会快很多

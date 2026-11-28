@@ -26,6 +26,7 @@ env/
 # Runtime / artifacts
 pretrained/
 outputs/
+/data/
 tts_preview.wav
 *.log
 .cache/
@@ -55,8 +56,7 @@ config/dev.local.yaml
 config/*.local.yaml
 
 # Keep guides and assets referenced by the README.
-/docs/*
-!/docs/LOCAL_QUICKSTART.md
-!/docs/assets/
-/docs/assets/*
-!/docs/assets/echopass-ui-screenshot.png
+
+
+docs/
+data/

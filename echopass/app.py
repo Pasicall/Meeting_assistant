@@ -132,6 +132,7 @@ except Exception:  # noqa: BLE001
     pass
 
 import threading
+import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -139,9 +140,10 @@ import torch
 import torchaudio
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from echopass.engine import (
@@ -158,7 +160,9 @@ from echopass.asr_errors import ASRSegmentError
 from echopass.asr_stream_pool import AsrStreamPool
 from echopass.meeting.cross_meeting import CrossMeetingRef, CrossMeetingSummarizer
 from echopass.meeting.summarizer import MeetingSummarizer
-from echopass.meeting.transcript_buffer import TranscriptBuffer
+from echopass.meeting.transcript_buffer import TranscriptBuffer, TranscriptItem, format_utterance, normalize_speaker
+from echopass.recordings.routes import recording_id_for_session, recording_owner, recording_router
+from echopass.recordings.store import RecordingError, RecordingStore, utc_now
 from echopass.session.manager import SessionManager
 from echopass.transport.schemas import event_message
 from echopass.transport.websocket_server import WebSocketHub
@@ -184,6 +188,8 @@ PG_DSN = _pg_dsn_raw if _pg_dsn_raw else None
 engine = CamPlusSpeakerEngine(
     repo_root=REPO_ROOT, model_id=MODEL_ID, pg_dsn=PG_DSN
 )
+_speaker_model_error: Optional[str] = None
+_speaker_retry_at = 0.0
 # KWS 仍用本地 FunASR，权重目录沿用 asr.funasr_base / SPEAKER_FUNASR_BASE。
 _funasr_base = cfg("asr.funasr_base", "SPEAKER_FUNASR_BASE", "", str)
 FUNASR_BASE = Path(_funasr_base).resolve() if _funasr_base else (REPO_ROOT / "pretrained" / "funasr")
@@ -273,6 +279,9 @@ def _tts_backend_ready() -> bool:
 
 ws_hub = WebSocketHub()
 transcript_buffer = TranscriptBuffer()
+recordings = RecordingStore(Path(cfg(
+    "recordings.data_dir", "ECHOPASS_RECORDINGS_DIR", str(Path(__file__).resolve().parent.parent / "data" / "recordings"), str,
+)).expanduser())
 _assistant_ttl_sec = cfg("assistant.ttl_sec", "SPEAKER_ASSISTANT_TTL_SEC", 25, int)
 # 会中助手多轮对话：仅保留最近 N 轮 user+assistant（按 session_id 分桶，进程内内存，重启即失）
 _assistant_chat_turns = max(0, cfg("assistant.chat_history_turns", "SPEAKER_ASSISTANT_CHAT_TURNS", 8, int))
@@ -333,7 +342,7 @@ _wake_ack_audio = _safe_wake_ack_audio_path(
     cfg("assistant.wake_ack_audio", "SPEAKER_WAKE_ACK_AUDIO", "", str),
 )
 dialogue_manager = DialogueManager(ttl_sec=_assistant_ttl_sec)
-meeting_summarizer = MeetingSummarizer(llm_chat_client=llm_chat)
+meeting_summarizer = MeetingSummarizer(llm_chat_client=llm_chat if _llm_url else None)
 cross_meeting_summarizer = CrossMeetingSummarizer(llm_chat_client=llm_chat)
 
 # 多会议并发：每个浏览器/标签页用唯一 session_id，由 SessionManager 维护元信息
@@ -355,6 +364,12 @@ def _touch_session(session_id: str) -> None:
         session_manager.touch(session_id)
 
 app = FastAPI(title="EchoPass 实时语音会议助手", version="1.0")
+
+@app.exception_handler(RecordingError)
+async def _recording_error(_request, exc):
+    return JSONResponse({"detail": str(exc)}, status_code=exc.status, headers={"Cache-Control": "no-store"})
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -364,7 +379,7 @@ app.add_middleware(
 )
 
 
-# ── 启动预热：CAM++ / 选定的 ASR / 可选 KWS ──
+# ── 启动预热：选定的 ASR / 可选 KWS ──
 # 默认开启；如需保留懒加载（例如调试时想快速重启），设 SPEAKER_PRELOAD_MODELS=0
 _PRELOAD_MODELS = cfg("preload_models", "SPEAKER_PRELOAD_MODELS", True, to_bool)
 
@@ -384,13 +399,10 @@ async def _preload_models() -> None:
             logger.exception("预加载失败: %s -> %s", name, e)
 
     logger.info(
-        "开始预加载模型 (CAM++ / %s%s) ...",
+        "开始预加载模型 (%s%s) ...",
         asr_engine.provider, " / KWS" if _kws_enabled else "",
     )
-    tasks = [
-        _warm("CAM++ 说话人模型", run_in_threadpool(engine._ensure_model)),
-        _warm(asr_engine.provider, asr_engine.preload()),
-    ]
+    tasks = [_warm(asr_engine.provider, asr_engine.preload())]
     if _kws_enabled:
         tasks.append(_warm("KWS 唤醒词模型", run_in_threadpool(kws_engine._ensure_model)))
     await asyncio.gather(*tasks)
@@ -421,6 +433,7 @@ class RecognizeResponse(BaseModel):
     start_ms: int = 0       # 相对会议开始的毫秒偏移（前端上传的 offset_ms）
     end_ms: int = 0         # start_ms + 本段音频时长
     duration_sec: float = 0.0
+    recording_update: Optional[Dict[str, Any]] = None
     message: Optional[str] = None
 
 
@@ -476,8 +489,46 @@ class SessionStopRequest(BaseModel):
     session_id: str
 
 
+def _check_recording_access(connection, session_id, *, writable=False):
+    recording_id = recording_id_for_session(session_id)
+    if recording_id:
+        owner = recording_owner(connection)
+        recordings.authorize(owner, recording_id, writable=writable and session_id == recording_id)
+        return owner
+    return None
+
+
+def _speaker_enabled_for_asr(connection, session_id: str) -> bool:
+    recording_id = recording_id_for_session(session_id)
+    if recording_id is None:
+        # Standalone recognition clients retain the legacy speaker-identification behavior.
+        return True
+    metadata = recordings.authorize(
+        recording_owner(connection), recording_id, writable=session_id == recording_id,
+    )
+    return metadata["speaker_identification_enabled"]
+
+
 async def emit_event(event_type: str, session_id: str = "default", payload: Optional[Dict[str, Any]] = None) -> None:
-    await ws_hub.emit(event_message(event_type=event_type, session_id=session_id, payload=payload or {}), session_id=session_id)
+    await ws_hub.emit(
+        event_message(event_type=event_type, session_id=session_id, payload=payload or {}),
+        session_id=session_id, include_global=recording_id_for_session(session_id) is None,
+    )
+
+
+async def _record_transcript(sid, speaker, text, raw, corrected, start_ms, end_ms, duration_sec,
+                             *, is_final=True, merge_adjacent=True, source_key=None):
+    if recording_id_for_session(sid) == sid:
+        if not is_final:
+            return None
+        item = TranscriptItem(speaker, text.strip(), raw.strip() or text.strip(), corrected, utc_now(),
+                              start_ms, end_ms, duration_sec)
+        return await run_in_threadpool(recordings.append_transcript, sid, item, source_key, merge_adjacent)
+    transcript_buffer.append(
+        session_id=sid, speaker=speaker, text=text, text_raw=raw, llm_corrected=corrected,
+        start_ms=start_ms, end_ms=end_ms, duration_sec=duration_sec, merge_adjacent=merge_adjacent,
+    )
+    return None
 
 
 _MEETING_CTX_MAX_ITEMS = cfg("assistant.meeting_ctx.max_items", "SPEAKER_MEETING_CTX_ITEMS", 20, int)
@@ -537,7 +588,11 @@ def _apply_participants_filter(
     - 白名单非空 → ``scores`` 只保留白名单内的条目；从剩余里挑最高分作为 ``spk``，
       高于 ``threshold`` 才返回，否则 ``spk=None``。
     """
-    wl = participants_registry.get(session_id)
+    recording_id = recording_id_for_session(session_id)
+    wl = (
+        recordings.participants(None, recording_id)
+        if recording_id else participants_registry.get(session_id)
+    )
     if not wl:
         return spk, float(best), scores
     filtered = [(n, float(s)) for (n, s) in scores if n in wl]
@@ -549,15 +604,48 @@ def _apply_participants_filter(
     return new_spk, top_score, filtered
 
 
+def _report_speaker_model_error(exc: Exception) -> str:
+    global _speaker_model_error, _speaker_retry_at
+    if isinstance(exc, FileNotFoundError):
+        message = "声纹模型权重缺失，可继续使用普通录音。"
+    else:
+        message = f"声纹模型加载失败（{type(exc).__name__}），可继续使用普通录音。"
+    _speaker_model_error = message
+    _speaker_retry_at = time.monotonic() + 30
+    return message
+
+
+def _match_transcript_speaker(pcm_16k: np.ndarray, session_id: str, threshold: float):
+    try:
+        emb = engine.embedding_from_pcm_float32(pcm_16k, 16000)
+        spk, score, scores = engine.identify(emb, threshold)
+        name, score, scores = _apply_participants_filter(session_id, spk, score, scores, threshold)
+        return normalize_speaker(name), score, scores
+    except Exception as exc:  # Voice matching is optional once ASR has accepted the audio.
+        if engine._model is None and not isinstance(exc, ValueError):
+            _report_speaker_model_error(exc)
+        logger.warning("声纹匹配失败，保留转录 session=%s type=%s", session_id, type(exc).__name__)
+        return None, 0.0, []
+
+
+async def _speaker_for_transcript(pcm_16k, session_id: str, threshold: float, enabled: bool):
+    if not enabled or pcm_16k is None or pcm_16k.size < 8000:
+        return None, 0.0, []
+    if engine._model is None and time.monotonic() < _speaker_retry_at:
+        return None, 0.0, []
+    return await run_in_threadpool(_match_transcript_speaker, pcm_16k, session_id, threshold)
+
+
 async def _finalize_stream_utterance(
     *,
     session_id: str,
     text_raw: str,
     start_ms: int,
     end_ms: int,
-    pcm_16k: np.ndarray,
+    pcm_16k: Optional[np.ndarray],
     threshold: float,
     hotword: Optional[str] = None,
+    speaker_enabled: bool = True,
 ) -> None:
     """火山流式 definite utterance：声纹识别、写转写缓冲并广播 WS 事件。"""
     text_raw = (text_raw or "").strip()
@@ -565,26 +653,8 @@ async def _finalize_stream_utterance(
         return
 
     sid = _normalize_session_id(session_id)
-    th = threshold
-    duration_sec = float(pcm_16k.size) / 16000.0 if pcm_16k.size else 0.0
-    if end_ms <= start_ms and pcm_16k.size:
-        end_ms = start_ms + int(round(duration_sec * 1000))
-
-    loop = asyncio.get_running_loop()
-    try:
-        emb = await loop.run_in_executor(
-            None,
-            lambda: engine.embedding_from_pcm_float32(pcm_16k, 16000),
-        )
-        spk, best, scores = await loop.run_in_executor(
-            None,
-            lambda: engine.identify(emb, th),
-        )
-    except ValueError:
-        logger.warning("流式 utterance 声纹 embedding 失败 session=%s", sid)
-        return
-
-    spk, best, scores = _apply_participants_filter(sid, spk, best, scores, th)
+    duration_sec = max(0, end_ms - start_ms) / 1000.0
+    spk, best, scores = await _speaker_for_transcript(pcm_16k, sid, threshold, speaker_enabled)
     hw = (hotword or _asr_hotword_env or "").strip() or None
 
     top_str = ", ".join(f"{n}={s:.3f}" for n, s in scores[:3])
@@ -603,27 +673,21 @@ async def _finalize_stream_utterance(
     if _asr_llm_correction and llm_corrector and text_raw.strip():
         try:
             text_final = await llm_corrector.correct(
-                text_raw, context=spk or "未知说话人",
+                text_raw, context=spk or "",
             )
             corrected = True
         except Exception:
             text_final = text_raw
 
-    transcript_buffer.append(
-        session_id=sid,
-        speaker=spk or "未知说话人",
-        text=text_final,
-        text_raw=text_raw,
-        llm_corrected=corrected,
-        start_ms=start_ms,
-        end_ms=end_ms,
-        duration_sec=duration_sec,
+    stored = await _record_transcript(
+        sid, spk, text_final, text_raw, corrected, start_ms, end_ms, duration_sec,
+        source_key=f"stream:{start_ms}:{end_ms}:{text_raw}",
     )
     await emit_event(
         "asr_final",
         session_id=sid,
         payload={
-            "speaker": spk or "未知说话人",
+            "speaker": spk,
             "text": text_final,
             "text_raw": text_raw,
             "llm_corrected": corrected,
@@ -631,6 +695,7 @@ async def _finalize_stream_utterance(
             "start_ms": start_ms,
             "end_ms": end_ms,
             "duration_sec": duration_sec,
+            "recording_update": stored,
         },
     )
 
@@ -642,16 +707,19 @@ def _resample_pcm16k(pcm: np.ndarray, sample_rate: int) -> np.ndarray:
     return torchaudio.functional.resample(wav_t, sample_rate, 16000).numpy()
 
 
-def _build_meeting_context(session_id: str) -> str:
-    """取 transcript_buffer 里最近的若干条发言，拼成可读的上下文喂给 LLM。"""
-    items = transcript_buffer.list_items(session_id)
+def _build_meeting_context(session_id: str, owner=None) -> str:
+    """取最近的发言，拼成可读的上下文喂给 LLM。"""
+    if owner and recording_id_for_session(session_id) == session_id:
+        _, items = recordings.transcript(owner, session_id)
+    else:
+        items = transcript_buffer.list_items(session_id)
     if not items:
         return ""
     items = items[-_MEETING_CTX_MAX_ITEMS:]
     lines: List[str] = []
     total = 0
     for it in reversed(items):  # 优先保留最近的发言，向前累加到字符上限
-        line = f"{it.speaker}：{it.text.strip()}"
+        line = format_utterance(it.speaker, it.text.strip())
         if not line.strip():
             continue
         if total + len(line) > _MEETING_CTX_MAX_CHARS and lines:
@@ -667,6 +735,7 @@ async def health():
     return {
         "ok": True,
         "model_ready": engine._model is not None,
+        "speaker_model_error": _speaker_model_error if engine._model is None else None,
         "asr_ready": await asr_engine.check_ready(),
         "asr_provider": asr_engine.provider,
         "asr_streaming": asr_engine.asr_streaming_enabled,
@@ -710,6 +779,11 @@ async def ws_control(websocket: WebSocket, session_id: str = "default"):
     都按真实业务 session_id 广播，``global`` 仅作可选 admin 监听通道。
     """
     sid = _normalize_session_id(session_id, fallback="default")
+    try:
+        await run_in_threadpool(_check_recording_access, websocket, sid)
+    except RecordingError:
+        await websocket.close(code=4404)
+        return
     await ws_hub.connect(websocket, session_id=sid)
     if sid not in ("default", "global"):
         try:
@@ -764,6 +838,11 @@ async def ws_asr_stream(
         return
 
     sid = _normalize_session_id(session_id)
+    try:
+        speaker_enabled = await run_in_threadpool(_speaker_enabled_for_asr, websocket, sid)
+    except RecordingError:
+        await websocket.close(code=4404)
+        return
     _touch_session(sid)
     th = threshold if threshold is not None else SIM_THRESHOLD
     hw = (hotword or _asr_hotword_env or "").strip() or None
@@ -784,12 +863,13 @@ async def ws_asr_stream(
             payload={
                 "text": partial,
                 "text_raw": partial,
-                "partial_start_ms": int(payload.get("partial_start_ms") or 0),
+                "partial_start_ms": payload.get("partial_start_ms"),
+                "speaker": None,
                 "is_final": False,
             },
         )
 
-    async def _on_sentence(meta: dict, pcm_slice: np.ndarray) -> None:
+    async def _on_sentence(meta: dict, pcm_slice: Optional[np.ndarray]) -> None:
         text = str(meta.get("text") or "").strip()
         if not text:
             return
@@ -804,15 +884,15 @@ async def ws_asr_stream(
                 pcm_16k=pcm_slice,
                 threshold=th,
                 hotword=hw,
+                speaker_enabled=speaker_enabled,
             )
         except Exception:  # noqa: BLE001
             logger.exception(
-                "流式句级声纹识别失败 session=%s text=%s",
-                sid,
-                text[:80],
+                "流式定稿写入失败 session=%s", sid,
             )
 
-    stream.set_callbacks(on_partial=_on_partial, on_sentence=_on_sentence)
+    stream.set_callbacks(on_partial=_on_partial, on_sentence=_on_sentence, retain_pcm=speaker_enabled)
+    requested_stop = False
 
     try:
         await asr_stream_pool.replace(sid, stream)
@@ -863,6 +943,7 @@ async def ws_asr_stream(
                 continue
             cmd = str(payload.get("cmd") or payload.get("command") or "").strip().lower()
             if cmd in ("stop", "close"):
+                requested_stop = True
                 break
             if cmd == "ping":
                 await websocket.send_json(event_message("pong", session_id=sid, payload={"ok": True}))
@@ -872,14 +953,13 @@ async def ws_asr_stream(
     except Exception:  # noqa: BLE001
         logger.exception("/ws/asr 未预期异常 session_id=%s", sid)
     finally:
-        try:
-            await stream.stop()
-        except Exception:  # noqa: BLE001
-            await stream.close()
-        await asr_stream_pool.close_session(sid)
+        stopped = await asr_stream_pool.close_session(sid, expected=stream)
+        if requested_stop:
+            # Keep the acknowledgement ordered after asr_final on the control socket.
+            await emit_event("asr_stream_stopped", sid, {"ok": stopped})
         try:
             await websocket.send_json(
-                event_message("asr_stream_stopped", session_id=sid, payload={"ok": True}),
+                event_message("asr_stream_stopped", session_id=sid, payload={"ok": stopped}),
             )
         except Exception:  # noqa: BLE001
             pass
@@ -888,6 +968,18 @@ async def ws_asr_stream(
 @app.get("/api/speakers")
 def list_speakers():
     return {"speakers": engine.list_speakers()}
+
+
+@app.post("/api/speakers/prepare")
+async def prepare_speaker_model():
+    if not await run_in_threadpool(engine.list_speakers):
+        raise HTTPException(409, "先为至少一位发言人注册声纹")
+    try:
+        await run_in_threadpool(engine.prepare_model)
+    except Exception as exc:
+        logger.warning("声纹模型预备失败 type=%s", type(exc).__name__)
+        raise HTTPException(503, _report_speaker_model_error(exc)) from exc
+    return {"model_ready": True}
 
 
 @app.post("/api/enroll")
@@ -903,15 +995,20 @@ async def enroll(
         raise HTTPException(400, "未收到音频")
     suffix = Path(audio.filename or "x.wav").suffix or ".wav"
     try:
-        emb = engine.embedding_from_upload(raw, suffix=suffix)
+        emb = await run_in_threadpool(engine.embedding_from_upload, raw, suffix=suffix)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
-    engine.enroll(name, emb)
+    except Exception as exc:
+        logger.warning("声纹注册失败 type=%s", type(exc).__name__)
+        detail = _report_speaker_model_error(exc) if engine._model is None else "声纹注册失败，请重试。"
+        raise HTTPException(503, detail) from exc
+    await run_in_threadpool(engine.enroll, name, emb)
     return {"ok": True, "name": name, "speakers": engine.list_speakers()}
 
 
 @app.post("/api/identify_file")
 async def identify_file(
+    request: Request,
     audio: UploadFile = File(...),
     threshold: Optional[float] = None,
     session_id: Optional[str] = None,
@@ -927,6 +1024,7 @@ async def identify_file(
         raise HTTPException(400, str(e)) from e
     spk, best, scores = engine.identify(emb, th)
     sid = _normalize_session_id(session_id)
+    await run_in_threadpool(_check_recording_access, request, sid)
     spk, best, scores = _apply_participants_filter(sid, spk, best, scores, th)
     score_items = [ScoreItem(name=n, score=s) for n, s in scores]
     return IdentifyResponse(
@@ -959,6 +1057,7 @@ async def identify_pcm(
         raise HTTPException(400, str(e)) from e
     spk, best, scores = engine.identify(emb, th)
     sid = _normalize_session_id(session_id)
+    await run_in_threadpool(_check_recording_access, request, sid)
     spk, best, scores = _apply_participants_filter(sid, spk, best, scores, th)
     score_items = [ScoreItem(name=n, score=s) for n, s in scores]
     return IdentifyResponse(
@@ -990,19 +1089,14 @@ async def _ordered_segments(session_id: str, *, admit: bool = False):
             _segments_pending -= 1
 
 
-def _prepare_segment(pcm: np.ndarray, sample_rate: int, threshold: float, is_final: bool):
-    # Torch 需要可写的输入；HTTP 请求体上的 NumPy 视图为只读。
+def _prepare_segment(pcm: np.ndarray, sample_rate: int, is_final: bool) -> Optional[np.ndarray]:
+    # Torch needs a writable input when resampling the read-only request body.
     pcm_16k = _resample_pcm16k(pcm.copy(), sample_rate)
-    if asr_engine.independent_segments or is_final:
-        if not np.isfinite(pcm_16k).all():
-            raise ValueError("PCM 包含无效采样值")
-        if np.max(np.abs(pcm_16k)) < 1e-5:
-            return None, None, 0.0, []
-        if pcm_16k.size < 8000:
-            # 尾段过短时仍可转写，CAM++ 至少需要约 0.5 秒。
-            return pcm_16k, None, 0.0, []
-    emb = engine.embedding_from_pcm_float32(pcm_16k, 16000)
-    return (pcm_16k, *engine.identify(emb, threshold))
+    if not pcm_16k.size or not np.isfinite(pcm_16k).all():
+        raise ValueError("PCM 包含无效采样值")
+    if (asr_engine.independent_segments or is_final) and np.max(np.abs(pcm_16k)) < 1e-5:
+        return None
+    return pcm_16k
 
 
 @app.post("/api/recognize_pcm")
@@ -1020,13 +1114,14 @@ async def recognize_pcm(
     if sample_rate <= 0:
         raise HTTPException(400, "sample_rate 必须为正数")
     sid = _normalize_session_id(session_id)
+    speaker_enabled = await run_in_threadpool(_speaker_enabled_for_asr, request, sid)
     queued_at = time.monotonic()
     try:
         async with _ordered_segments(sid, admit=True):
             if asr_engine.independent_segments:
                 logger.info("%s session=%s offset_ms=%d session_queue=%.3fs",
                             asr_engine.provider, sid, offset_ms, time.monotonic() - queued_at)
-            return await _recognize_segment(request, sample_rate, sid, is_final, th, hotword, offset_ms)
+            return await _recognize_segment(request, sample_rate, sid, is_final, th, hotword, offset_ms, speaker_enabled)
     except ASRSegmentError as exc:
         logger.warning("%s session=%s offset_ms=%d: %s", asr_engine.provider, sid, offset_ms, exc)
         raise HTTPException(exc.status_code, str(exc)) from exc
@@ -1034,7 +1129,7 @@ async def recognize_pcm(
 
 async def _recognize_segment(
     request: Request, sample_rate: int, sid: str, is_final: bool,
-    th: float, hotword: Optional[str], offset_ms: int,
+    th: float, hotword: Optional[str], offset_ms: int, speaker_enabled: bool,
 ) -> RecognizeResponse:
     body = await request.body()
     if len(body) < 256:
@@ -1052,16 +1147,14 @@ async def _recognize_segment(
     await emit_event("audio_chunk_received", session_id=sid, payload={"sample_rate": sample_rate, "samples": int(pcm.size), "is_final": bool(is_final)})
 
     try:
-        pcm_16k, spk, best, scores = await run_in_threadpool(_prepare_segment, pcm, sample_rate, th, is_final)
+        pcm_16k = await run_in_threadpool(_prepare_segment, pcm, sample_rate, is_final)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
-    spk, best, scores = _apply_participants_filter(sid, spk, best, scores, th)
-    score_items = [ScoreItem(name=n, score=s) for n, s in scores]
-
     hw = ((hotword or _asr_hotword_env).strip() or None) if asr_engine.supports_hotwords else None
     text_raw = ""
     if pcm_16k is not None:
         text_raw = await asr_engine.transcribe_segment(pcm_16k, sid, is_final=is_final, hotword=hw)
+    spk, best, scores = await _speaker_for_transcript(pcm_16k, sid, th, speaker_enabled)
     if text_raw.strip():
         logger.info(
             "ASR [%s] speaker=%s score=%.3f hotword=%s text=%s",
@@ -1074,29 +1167,24 @@ async def _recognize_segment(
     if _asr_llm_correction and llm_corrector and text_raw.strip():
         try:
             text_final = await llm_corrector.correct(
-                text_raw, context=spk or "未知说话人"
+                text_raw, context=spk or ""
             )
             corrected = True
         except Exception:
             text_final = text_raw
 
+    stored = None
     if text_final.strip():
-        transcript_buffer.append(
-            session_id=sid,
-            speaker=spk or "未知说话人",
-            text=text_final,
-            text_raw=text_raw,
-            llm_corrected=corrected,
-            start_ms=start_ms,
-            end_ms=end_ms,
-            duration_sec=duration_sec,
-            merge_adjacent=not asr_engine.independent_segments,
+        finalized = is_final or asr_engine.independent_segments
+        stored = await _record_transcript(
+            sid, spk, text_final, text_raw, corrected, start_ms, end_ms, duration_sec,
+            is_final=finalized, merge_adjacent=not asr_engine.independent_segments, source_key=f"segment:{start_ms}",
         )
         await emit_event(
             "asr_final" if is_final or asr_engine.independent_segments else "asr_interim",
             session_id=sid,
             payload={
-                "speaker": spk or "未知说话人",
+                "speaker": spk,
                 "text": text_final,
                 "text_raw": text_raw,
                 "llm_corrected": corrected,
@@ -1104,6 +1192,7 @@ async def _recognize_segment(
                 "start_ms": start_ms,
                 "end_ms": end_ms,
                 "duration_sec": duration_sec,
+                "recording_update": stored,
             },
         )
 
@@ -1111,25 +1200,27 @@ async def _recognize_segment(
         speaker=spk,
         score=best,
         threshold=th,
-        scores=score_items,
+        scores=[ScoreItem(name=name, score=score) for name, score in scores],
         text=text_final,
         text_raw=text_raw,
         llm_corrected=corrected,
         start_ms=start_ms,
         end_ms=end_ms,
         duration_sec=duration_sec,
-        message=None if spk else ("未匹配已注册说话人" if scores else "请先注册说话人"),
+        recording_update=stored,
+        message=None if spk or not speaker_enabled else ("未匹配已注册说话人" if scores else "请先注册说话人"),
     )
 
 
 @app.post("/api/asr_reset")
-async def asr_reset(session_id: str = "default"):
+async def asr_reset(request: Request, session_id: str = "default"):
     """重置 ASR 流式 session（开始新一轮对话时调用）。
 
     同一场会议在录音/暂停切换时会反复 reset，因此 **不** 在这里清空参与者白名单；
     白名单生命周期跟随 ``session_manager.stop`` 或 ``/api/meeting/sessions/stop``。
     """
     sid = _normalize_session_id(session_id)
+    await run_in_threadpool(_check_recording_access, request, sid)
     async with _ordered_segments(sid):
         if asr_stream_pool is not None:
             await asr_stream_pool.close_session(sid)
@@ -1149,6 +1240,7 @@ async def asr_reset(session_id: str = "default"):
 async def kws(request: Request, sample_rate: int, session_id: str = "default"):
     """关键词唤醒检测。Body 为 float32 小端单声道 PCM。"""
     sid = _normalize_session_id(session_id)
+    await run_in_threadpool(_check_recording_access, request, sid)
     _touch_session(sid)
     body = await request.body()
     if len(body) < 256 or len(body) % 4 != 0:
@@ -1218,6 +1310,7 @@ async def tts_proxy(request: Request):
     body = await request.json()
     text = body.get("text", "").strip()
     session_id = _normalize_session_id(str(body.get("session_id", "default")))
+    await run_in_threadpool(_check_recording_access, request, session_id)
     _touch_session(session_id)
     if not text:
         raise HTTPException(400, "text 不能为空")
@@ -1329,13 +1422,30 @@ async def tts_proxy(request: Request):
     )
 
 
+async def _save_assistant_turn(owner, recording_id, session_id, question, prompt, answer):
+    if recording_id:
+        await run_in_threadpool(recordings.add_turn, owner, recording_id, question, answer)
+    else:
+        _assistant_history_append(session_id, prompt, answer)
+
+
 @app.post("/api/assistant/reply")
-async def assistant_reply(req: AssistantReplyRequest):
+async def assistant_reply(req: AssistantReplyRequest, request: Request):
     text = req.text.strip()
     if not text:
         raise HTTPException(400, "text 不能为空")
     sid = _normalize_session_id(req.session_id)
     req.session_id = sid
+    await run_in_threadpool(_check_recording_access, request, sid)
+    meeting_sid = (req.meeting_session_id or "").strip() or sid
+    owner = await run_in_threadpool(_check_recording_access, request, meeting_sid)
+    recording_id = recording_id_for_session(meeting_sid)
+    if recording_id and meeting_sid != recording_id:
+        recording_id = None
+    if recording_id and recording_id_for_session(sid) != recording_id:
+        # A legacy default/global session must never broadcast a private recording's answer.
+        sid = f"chat_{recording_id}"
+        req.session_id = sid
     _touch_session(sid)
     if not dialogue_manager.is_active(sid):
         dialogue_manager.start(sid)
@@ -1344,8 +1454,7 @@ async def assistant_reply(req: AssistantReplyRequest):
         dialogue_manager.touch(sid)
 
     # 会议上下文：优先取实时识别的 session，回退到 wake 自己的 session。
-    meeting_sid = (req.meeting_session_id or "").strip() or req.session_id
-    meeting_ctx = _build_meeting_context(meeting_sid)
+    meeting_ctx = await run_in_threadpool(_build_meeting_context, meeting_sid, owner)
 
     system_prompt = "你是会议语音助手，回答需要简洁准确、口语化、可直接口播。"
     if meeting_ctx:
@@ -1356,12 +1465,16 @@ async def assistant_reply(req: AssistantReplyRequest):
             f"\n\n【会议实时纪要】\n{meeting_ctx}"
         )
 
-    speaker_tag = (req.speaker or "").strip()
+    speaker_tag = normalize_speaker(req.speaker)
     user_msg = f"【{speaker_tag}】{text}" if speaker_tag else text
     prompt = f"用户说：{user_msg}\n请给出简洁、可口播的中文回复。"
-    messages = _assistant_messages_for_llm(req.session_id, system_prompt, prompt)
+    if recording_id:
+        history = await run_in_threadpool(recordings.history, owner, recording_id, _assistant_chat_turns)
+        messages = [{"role": "system", "content": system_prompt}, *history, {"role": "user", "content": prompt}]
+    else:
+        messages = _assistant_messages_for_llm(req.session_id, system_prompt, prompt)
     llm_text = await llm_chat.chat_complete(messages, max_tokens=256, temperature=0.3)
-    _assistant_history_append(req.session_id, prompt, llm_text)
+    await _save_assistant_turn(owner, recording_id, sid, text, prompt, llm_text)
     logger.info(
         "Assistant [%s] ctx_chars=%d use_tts=%s user=%s reply=%s",
         req.session_id, len(meeting_ctx), bool(req.use_tts), text, (llm_text or "").strip(),
@@ -1376,7 +1489,7 @@ async def assistant_reply(req: AssistantReplyRequest):
 
 
 @app.post("/api/assistant/stream")
-async def assistant_stream(req: AssistantReplyRequest):
+async def assistant_stream(req: AssistantReplyRequest, request: Request):
     """LLM 流式输出（SSE）；在 provider=volc_bidirection 且 use_tts 时串联火山双向流式 TTS。
 
     事件行：`data: {"type":"text_delta"|"audio_pcm_b64"|"done"|"error", ...}\\n\\n`
@@ -1387,6 +1500,16 @@ async def assistant_stream(req: AssistantReplyRequest):
         raise HTTPException(400, "text 不能为空")
     sid = _normalize_session_id(req.session_id)
     req.session_id = sid
+    await run_in_threadpool(_check_recording_access, request, sid)
+    meeting_sid = (req.meeting_session_id or "").strip() or sid
+    owner = await run_in_threadpool(_check_recording_access, request, meeting_sid)
+    recording_id = recording_id_for_session(meeting_sid)
+    if recording_id and meeting_sid != recording_id:
+        recording_id = None
+    if recording_id and recording_id_for_session(sid) != recording_id:
+        # A legacy default/global session must never broadcast a private recording's answer.
+        sid = f"chat_{recording_id}"
+        req.session_id = sid
     _touch_session(sid)
     if not dialogue_manager.is_active(sid):
         dialogue_manager.start(sid)
@@ -1396,8 +1519,7 @@ async def assistant_stream(req: AssistantReplyRequest):
     else:
         dialogue_manager.touch(sid)
 
-    meeting_sid = (req.meeting_session_id or "").strip() or req.session_id
-    meeting_ctx = _build_meeting_context(meeting_sid)
+    meeting_ctx = await run_in_threadpool(_build_meeting_context, meeting_sid, owner)
 
     system_prompt = "你是会议语音助手，回答需要简洁准确、口语化、可直接口播。"
     if meeting_ctx:
@@ -1408,10 +1530,14 @@ async def assistant_stream(req: AssistantReplyRequest):
             f"\n\n【会议实时纪要】\n{meeting_ctx}"
         )
 
-    speaker_tag = (req.speaker or "").strip()
+    speaker_tag = normalize_speaker(req.speaker)
     user_msg = f"【{speaker_tag}】{text}" if speaker_tag else text
     prompt = f"用户说：{user_msg}\n请给出简洁、可口播的中文回复。"
-    llm_messages = _assistant_messages_for_llm(req.session_id, system_prompt, prompt)
+    if recording_id:
+        history = await run_in_threadpool(recordings.history, owner, recording_id, _assistant_chat_turns)
+        llm_messages = [{"role": "system", "content": system_prompt}, *history, {"role": "user", "content": prompt}]
+    else:
+        llm_messages = _assistant_messages_for_llm(req.session_id, system_prompt, prompt)
 
     stream_volc_tts = (
         bool(req.use_tts)
@@ -1446,7 +1572,7 @@ async def assistant_stream(req: AssistantReplyRequest):
                         + "\n\n"
                     )
                 full = "".join(full_parts)
-                _assistant_history_append(req.session_id, prompt, full)
+                await _save_assistant_turn(owner, recording_id, sid, text, prompt, full)
                 logger.info(
                     "Assistant stream [%s] ctx_chars=%d stream_tts=0 user=%s reply_len=%d",
                     req.session_id, len(meeting_ctx), text, len(full),
@@ -1556,7 +1682,7 @@ async def assistant_stream(req: AssistantReplyRequest):
                         pass
 
             full = "".join(full_parts)
-            _assistant_history_append(req.session_id, prompt, full)
+            await _save_assistant_turn(owner, recording_id, sid, text, prompt, full)
             logger.info(
                 "Assistant stream [%s] ctx_chars=%d stream_tts=1 user=%s reply_len=%d",
                 req.session_id, len(meeting_ctx), text, len(full),
@@ -1594,6 +1720,8 @@ async def assistant_stream(req: AssistantReplyRequest):
 @app.post("/api/meeting/summary")
 async def meeting_summary(req: MeetingSummaryRequest):
     sid = _normalize_session_id(req.session_id)
+    if recording_id_for_session(sid):
+        raise HTTPException(404, "请通过录音接口访问")
     _touch_session(sid)
     await emit_event("meeting_summary_requested", sid, {"title": req.title})
     items = transcript_buffer.list_items(sid)
@@ -1626,6 +1754,8 @@ async def meeting_summary_cross(req: CrossMeetingSummaryRequest):
 @app.get("/api/meeting/transcript")
 def meeting_transcript(session_id: str = "default"):
     sid = _normalize_session_id(session_id)
+    if recording_id_for_session(sid):
+        raise HTTPException(404, "请通过录音接口访问")
     _touch_session(sid)
     return {"session_id": sid, "items": transcript_buffer.list_dicts(sid)}
 
@@ -1637,6 +1767,8 @@ async def meeting_chapters(req: MeetingChaptersRequest):
     返回 {"session_id": ..., "generated_at": iso8601, "chapters": [...]}.
     """
     sid = _normalize_session_id(req.session_id)
+    if recording_id_for_session(sid):
+        raise HTTPException(404, "请通过录音接口访问")
     _touch_session(sid)
     items = transcript_buffer.list_items(sid)
     chapters = await meeting_summarizer.chapters(items)
@@ -1681,11 +1813,11 @@ def _build_transcript_txt(items: List[Dict[str, Any]]) -> str:
     for it in items:
         start_ms = it.get("start_ms")
         ts = _fmt_mmss(start_ms / 1000.0) if start_ms is not None else "--:--"
-        who = it.get("who") or it.get("speaker") or "未知"
+        who = normalize_speaker(it.get("speaker")) or it.get("who")
         text = (it.get("text") or "").strip()
         if not text:
             continue
-        lines.append(f"[{ts}] {who}：{text}")
+        lines.append(f"[{ts}] {format_utterance(who, text)}")
     return "\n".join(lines) + "\n"
 
 
@@ -1818,6 +1950,15 @@ async def meeting_export(
     except json.JSONDecodeError:
         summary_obj = None
 
+    buf = io.BytesIO()
+    disposition = _pack_meeting_zip(buf, audio_bytes, transcript_items, summary_obj, title, session_id)
+    return Response(
+        content=buf.getvalue(), media_type="application/zip",
+        headers={"Content-Disposition": disposition},
+    )
+
+
+def _pack_meeting_zip(output, audio, transcript_items, summary_obj, title, session_id):
     now = _dt.datetime.now()
     stamp = now.strftime("%Y-%m-%d_%H%M%S")
     generated_at = now.strftime("%Y-%m-%d %H:%M:%S")
@@ -1840,12 +1981,14 @@ async def meeting_export(
         f"  summary.json    - 最终会议纪要结构化数据\n"
     )
 
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+    with zipfile.ZipFile(output, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         # 音频不压缩（WAV 是 PCM，压缩效果差且拖慢导出）
         zi = zipfile.ZipInfo(filename="audio.wav", date_time=now.timetuple()[:6])
         zi.compress_type = zipfile.ZIP_STORED
-        zf.writestr(zi, audio_bytes)
+        if isinstance(audio, Path):
+            zf.write(audio, arcname="audio.wav", compress_type=zipfile.ZIP_STORED)
+        else:
+            zf.writestr(zi, audio)
         zf.writestr("transcript.txt", transcript_txt)
         zf.writestr(
             "transcript.json",
@@ -1858,22 +2001,26 @@ async def meeting_export(
         )
         zf.writestr("README.txt", readme)
 
-    zip_bytes = buf.getvalue()
-    logger.info(
-        "Meeting export [%s]: audio=%.1fKB transcript=%d lines summary=%s zip=%.1fKB",
-        session_id, len(audio_bytes) / 1024.0, len(transcript_items),
-        "yes" if summary_obj else "no", len(zip_bytes) / 1024.0,
-    )
-
     # Content-Disposition 的 filename 要兼容 ASCII + UTF-8
     ascii_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", zip_name) or "meeting.zip"
     from urllib.parse import quote
     utf8_name = quote(zip_name)
     disposition = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8_name}"
-    return Response(
-        content=zip_bytes,
-        media_type="application/zip",
-        headers={"Content-Disposition": disposition},
+    return disposition
+
+
+def _export_saved_recording(audio_path, transcript_items, summary_obj, title, session_id):
+    with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tmp:
+        archive = Path(tmp.name)
+    try:
+        disposition = _pack_meeting_zip(archive, audio_path, transcript_items, summary_obj, title, session_id)
+    except BaseException:
+        archive.unlink()
+        raise
+    return FileResponse(
+        archive, media_type="application/zip",
+        headers={"Content-Disposition": disposition, "Cache-Control": "private, no-store"},
+        background=BackgroundTask(archive.unlink),
     )
 
 
@@ -1881,6 +2028,8 @@ async def meeting_export(
 def get_meeting_participants(session_id: str):
     """获取本场会议的参与者白名单（声纹库筛选用）。空数组表示不过滤。"""
     sid = _normalize_session_id(session_id)
+    if recording_id_for_session(sid):
+        raise HTTPException(404, "请通过录音接口访问")
     if sid == "default":
         raise HTTPException(400, "session_id 不能为空或 default")
     _touch_session(sid)
@@ -1895,6 +2044,8 @@ def get_meeting_participants(session_id: str):
 def set_meeting_participants(req: ParticipantsSetRequest):
     """设置本场会议的参与者白名单。``names`` 为空 => 等同于不过滤。"""
     sid = _normalize_session_id(req.session_id)
+    if recording_id_for_session(sid):
+        raise HTTPException(404, "请通过录音接口访问")
     if sid == "default":
         raise HTTPException(400, "session_id 不能为空或 default")
     _touch_session(sid)
@@ -1921,6 +2072,8 @@ def list_meeting_sessions():
     """列出后端已知的活跃会议（运维 / 管理用）。"""
     out = []
     for s in session_manager.list():
+        if recording_id_for_session(s.session_id):
+            continue
         out.append({
             "session_id": s.session_id,
             "label": s.label,
@@ -1935,6 +2088,8 @@ def list_meeting_sessions():
 @app.post("/api/meeting/sessions/start")
 def start_meeting_session(req: SessionStartRequest):
     sid = _normalize_session_id(req.session_id)
+    if recording_id_for_session(sid):
+        raise HTTPException(404, "请通过录音接口访问")
     if sid == "default":
         raise HTTPException(400, "session_id 不能为空或 default")
     s = session_manager.start(sid, label=req.label)
@@ -1949,6 +2104,8 @@ def start_meeting_session(req: SessionStartRequest):
 @app.post("/api/meeting/sessions/stop")
 async def stop_meeting_session(req: SessionStopRequest):
     sid = _normalize_session_id(req.session_id)
+    if recording_id_for_session(sid):
+        raise HTTPException(404, "请通过录音接口访问")
     if sid == "default":
         raise HTTPException(400, "session_id 不能为空或 default")
     async with _ordered_segments(sid):
@@ -1971,6 +2128,25 @@ def delete_speaker(name: str):
     if not engine.remove_speaker(name):
         raise HTTPException(404, "无此说话人")
     return {"ok": True, "speakers": engine.list_speakers()}
+
+
+async def _release_live_recording(recording_id):
+    try:
+        async with _ordered_segments(recording_id):
+            if asr_stream_pool is not None:
+                await asr_stream_pool.close_session(recording_id)
+            asr_engine.reset_session(recording_id)
+            asr_engine.reset_session(f"wake_{recording_id}")
+        transcript_buffer.clear(f"wake_{recording_id}")
+        transcript_buffer.clear(f"chat_input_{recording_id}")
+        session_manager.stop(recording_id)
+    except Exception:
+        logger.exception("录音已归档，但清理实时会话失败 id=%s", recording_id)
+
+
+app.include_router(recording_router(
+    recordings, meeting_summarizer, engine.list_speakers, _export_saved_recording, _release_live_recording,
+))
 
 
 STATIC = Path(__file__).resolve().parent / "static"

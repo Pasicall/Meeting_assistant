@@ -32,18 +32,20 @@ class AsrStreamPool:
         if old is not None and old is not session:
             await old.close()
 
-    async def close_session(self, session_id: str) -> None:
+    async def close_session(self, session_id: str, *, expected=None) -> bool:
         sid = (session_id or "").strip()
-        if not sid:
-            return
         async with self._lock:
-            session = self._sessions.pop(sid, None)
-        if session is not None:
-            try:
-                await session.stop()
-            except Exception:  # noqa: BLE001
-                await session.close()
-            logger.debug("ASR 流式会话已关闭 session_id=%s", sid)
+            session = self._sessions.get(sid)
+            if session is None or (expected is not None and session is not expected):
+                return False
+            self._sessions.pop(sid)
+        try:
+            await session.stop()
+        except Exception:  # noqa: BLE001
+            await session.close()
+            return False
+        logger.debug("ASR 流式会话已关闭 session_id=%s", sid)
+        return True
 
     async def close_all(self) -> None:
         async with self._lock:

@@ -11,6 +11,10 @@ import urllib.request
 from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
 
 
+class ChatCompletionTruncated(Exception):
+    """The provider stopped generation at its output token limit."""
+
+
 def _http_error_message(body: str) -> str:
     """从 OpenAI 兼容错误 JSON 或纯文本里抽出可读说明。"""
     body = (body or "").strip()
@@ -67,6 +71,8 @@ class LLMChatClient:
         messages: List[Dict[str, Any]],
         max_tokens: int = 512,
         temperature: float = 0.3,
+        *,
+        require_complete: bool = False,
     ) -> str:
         """OpenAI Chat 多轮。messages 须含 system 与若干 user/assistant（按时间顺序）。"""
         if not self._url:
@@ -107,16 +113,18 @@ class LLMChatClient:
         err = data.get("error") if isinstance(data, dict) else None
         if isinstance(err, dict) and err.get("message"):
             raise RuntimeError(f"LLM 返回错误: {err.get('message')}")
-        content = (
-            data.get("choices", [{}])[0]
-            .get("message", {})
-            .get("content", "")
-        )
+        choice = (data.get("choices") or [{}])[0]
+        if require_complete and choice.get("finish_reason") == "length":
+            raise ChatCompletionTruncated()
+        content = (choice.get("message") or {}).get("content", "")
         if content is None:
             return ""
         return str(content).strip()
 
-    async def reply(self, text: str, system_prompt: str = "你是会议语音助手。", max_tokens: int = 512) -> str:
+    async def reply(
+        self, text: str, system_prompt: str = "你是会议语音助手。", max_tokens: int = 512,
+        *, require_complete: bool = False,
+    ) -> str:
         return await self.chat_complete(
             [
                 {"role": "system", "content": system_prompt},
@@ -124,6 +132,7 @@ class LLMChatClient:
             ],
             max_tokens=max_tokens,
             temperature=0.3,
+            require_complete=require_complete,
         )
 
     def _iter_chat_deltas_sync(

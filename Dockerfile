@@ -10,6 +10,7 @@
 #     -v $PWD/.docker_data/cache:/app/.cache \
 #     -v $PWD/.docker_data/ssl:/app/ssl \
 #     -v $PWD/.docker_data/pretrained:/app/pretrained \
+#     -v $PWD/.docker_data/recordings:/app/data \
 #     -v $PWD/config/prod.yaml:/app/config/prod.yaml:ro \
 #     -e ECHOPASS_CONFIG=config/prod.yaml \
 #     echopass:1.0
@@ -67,7 +68,7 @@ RUN chmod +x scripts/run.sh
 ENV MODELSCOPE_CACHE=/app/.cache/modelscope \
     HF_HOME=/app/.cache/huggingface \
     XDG_CACHE_HOME=/app/.cache
-RUN mkdir -p /app/.cache /app/ssl /app/pretrained
+RUN mkdir -p /app/.cache /app/ssl /app/pretrained /app/data
 
 # ── 烤一份备用自签证书到 /opt/echopass-default-ssl/ ─────────
 # 该目录不是 VOLUME，即便用户把 /app/ssl 绑定到宿主机空目录，这份证书
@@ -80,7 +81,7 @@ RUN mkdir -p /opt/echopass-default-ssl \
         -out    /opt/echopass-default-ssl/cert.pem \
  && chmod 600 /opt/echopass-default-ssl/key.pem
 
-VOLUME ["/app/.cache", "/app/ssl", "/app/pretrained"]
+VOLUME ["/app/.cache", "/app/ssl", "/app/pretrained", "/app/data"]
 
 EXPOSE 8765
 

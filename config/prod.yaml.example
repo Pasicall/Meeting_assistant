@@ -23,6 +23,11 @@ assistant:
     max_chars: 1500
 
 # AI 章节：按话题切分 + 标题/摘要（见 echopass/meeting/summarizer.py）
+# 录音归档默认保存在项目 data/recordings。容器请持久挂载 /app/data。
+# 可用 ECHOPASS_RECORDINGS_DIR 指定其他路径。
+recordings:
+  data_dir: ""
+
 meeting:
   # 会议录音前端 VAD 默认值（/api/health 下发，设置抽屉可覆盖）
   vad:
@@ -38,6 +43,7 @@ meeting:
     # 单次请求最多纳入多少场（防止 prompt 过长）；环境变量 SPEAKER_CROSS_SUMMARY_MAX_MEETINGS 可覆盖
     max_meetings: 20
 
+# 预热 ASR 和已启用的唤醒模型。声纹模型在注册或启用识别时按需加载。
 preload_models: true
 
 llm:
