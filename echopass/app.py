@@ -161,8 +161,10 @@ from echopass.asr_stream_pool import AsrStreamPool
 from echopass.meeting.cross_meeting import CrossMeetingRef, CrossMeetingSummarizer
 from echopass.meeting.summarizer import MeetingSummarizer
 from echopass.meeting.transcript_buffer import TranscriptBuffer, TranscriptItem, format_utterance, normalize_speaker
+from echopass.recordings.import_routes import recording_import_router
+from echopass.recordings.importer import RecordingImporter
 from echopass.recordings.routes import recording_id_for_session, recording_owner, recording_router
-from echopass.recordings.store import RecordingError, RecordingStore, utc_now
+from echopass.recordings.store import SAMPLE_RATE, RecordingError, RecordingStore, utc_now
 from echopass.session.manager import SessionManager
 from echopass.transport.schemas import event_message
 from echopass.transport.websocket_server import WebSocketHub
@@ -198,6 +200,7 @@ asr_stream_pool = AsrStreamPool() if asr_engine.asr_streaming_enabled else None
 _asr_max_segment_sec = getattr(asr_engine, "max_segment_sec", None)
 _segment_locks = WeakValueDictionary()
 _segments_pending = 0
+_live_stream_requests = 0
 
 # LLM：仓库不含密钥；在 config 或环境变量中填写 llm.api_url / api_key / model。
 _llm_url   = cfg("llm.api_url", "SPEAKER_LLM_API_URL", "", str)
@@ -205,6 +208,7 @@ _llm_key   = cfg("llm.api_key", "SPEAKER_LLM_API_KEY", "", str)
 _llm_model = cfg("llm.model",   "SPEAKER_LLM_MODEL",   "", str)
 _llm_timeout = max(5.0, cfg("llm.timeout_sec", "SPEAKER_LLM_TIMEOUT_SEC", 120.0, float))
 _asr_llm_correction = cfg("llm.asr_correction", "SPEAKER_ASR_LLM_CORRECTION", False, to_bool)
+_llm_correction_available = bool(_llm_url and _llm_model)
 # ASR 热词（前端 query 参数 hotword 优先级更高）
 _asr_hotword_env = cfg("asr.hotword", "SPEAKER_ASR_HOTWORD", "", str) if asr_engine.supports_hotwords else ""
 llm_corrector = LLMCorrector(api_url=_llm_url, api_key=_llm_key, model=_llm_model)
@@ -504,9 +508,18 @@ def _speaker_enabled_for_asr(connection, session_id: str) -> bool:
         # Standalone recognition clients retain the legacy speaker-identification behavior.
         return True
     metadata = recordings.authorize(
-        recording_owner(connection), recording_id, writable=session_id == recording_id,
+        recording_owner(connection), recording_id, writable=session_id == recording_id, live=session_id == recording_id,
     )
     return metadata["speaker_identification_enabled"]
+
+
+def _llm_correction_for_asr(session_id: str, requested: Optional[bool]) -> bool:
+    if not _llm_correction_available:
+        return False
+    # The browser preference only applies to the meeting recording it is transcribing.
+    if requested is not None and recording_id_for_session(session_id) == session_id:
+        return requested
+    return _asr_llm_correction
 
 
 async def emit_event(event_type: str, session_id: str = "default", payload: Optional[Dict[str, Any]] = None) -> None:
@@ -636,6 +649,15 @@ async def _speaker_for_transcript(pcm_16k, session_id: str, threshold: float, en
     return await run_in_threadpool(_match_transcript_speaker, pcm_16k, session_id, threshold)
 
 
+async def _correct_asr_text(text, speaker, enabled):
+    if enabled and text.strip():
+        try:
+            return await llm_corrector.correct(text, context=speaker or ""), True
+        except Exception:
+            pass
+    return text, False
+
+
 async def _finalize_stream_utterance(
     *,
     session_id: str,
@@ -644,6 +666,7 @@ async def _finalize_stream_utterance(
     end_ms: int,
     pcm_16k: Optional[np.ndarray],
     threshold: float,
+    llm_correction: bool,
     hotword: Optional[str] = None,
     speaker_enabled: bool = True,
 ) -> None:
@@ -668,16 +691,7 @@ async def _finalize_stream_utterance(
         text_raw,
     )
 
-    text_final = text_raw
-    corrected = False
-    if _asr_llm_correction and llm_corrector and text_raw.strip():
-        try:
-            text_final = await llm_corrector.correct(
-                text_raw, context=spk or "",
-            )
-            corrected = True
-        except Exception:
-            text_final = text_raw
+    text_final, corrected = await _correct_asr_text(text_raw, spk, llm_correction)
 
     stored = await _record_transcript(
         sid, spk, text_final, text_raw, corrected, start_ms, end_ms, duration_sec,
@@ -747,7 +761,8 @@ async def health():
         # 兼容保留（前端 status lamp 仍引用这两个字段）：云端引擎下值固定
         "funasr_base": str(FUNASR_BASE),
         "funasr_local_weights": True,
-        "llm_correction": bool(llm_corrector) and _asr_llm_correction,
+        "llm_correction": _llm_correction_available and _asr_llm_correction,
+        "llm_correction_available": _llm_correction_available,
         "llm_timeout_sec": _llm_timeout,
         "kws_enabled": _kws_enabled,
         "kws_keywords": _kws_keywords,
@@ -830,8 +845,18 @@ async def ws_asr_stream(
     sample_rate: int = 16000,
     threshold: Optional[float] = None,
     hotword: Optional[str] = None,
+    llm_correction: Optional[bool] = None,
 ):
     """会议录音 ASR 长连接：浏览器持续送 PCM，火山云端 VAD 产出 definite utterances。"""
+    global _live_stream_requests
+    _live_stream_requests += 1
+    try:
+        await _run_ws_asr_stream(websocket, session_id, sample_rate, threshold, hotword, llm_correction)
+    finally:
+        _live_stream_requests -= 1
+
+
+async def _run_ws_asr_stream(websocket, session_id, sample_rate, threshold, hotword, llm_correction):
     if asr_stream_pool is None:
         await websocket.accept()
         await websocket.close(code=4403, reason=f"{asr_engine.provider} uses /api/recognize_pcm")
@@ -843,6 +868,7 @@ async def ws_asr_stream(
     except RecordingError:
         await websocket.close(code=4404)
         return
+    correction_enabled = _llm_correction_for_asr(sid, llm_correction)
     _touch_session(sid)
     th = threshold if threshold is not None else SIM_THRESHOLD
     hw = (hotword or _asr_hotword_env or "").strip() or None
@@ -883,6 +909,7 @@ async def ws_asr_stream(
                 end_ms=end_ms,
                 pcm_16k=pcm_slice,
                 threshold=th,
+                llm_correction=correction_enabled,
                 hotword=hw,
                 speaker_enabled=speaker_enabled,
             )
@@ -1108,6 +1135,7 @@ async def recognize_pcm(
     threshold: Optional[float] = None,
     hotword: Optional[str] = None,
     offset_ms: int = 0,
+    llm_correction: Optional[bool] = None,
 ):
     """对一段单声道 float32 PCM 进行说话人识别和转写。"""
     th = threshold if threshold is not None else SIM_THRESHOLD
@@ -1115,13 +1143,16 @@ async def recognize_pcm(
         raise HTTPException(400, "sample_rate 必须为正数")
     sid = _normalize_session_id(session_id)
     speaker_enabled = await run_in_threadpool(_speaker_enabled_for_asr, request, sid)
+    correction_enabled = _llm_correction_for_asr(sid, llm_correction)
     queued_at = time.monotonic()
     try:
         async with _ordered_segments(sid, admit=True):
             if asr_engine.independent_segments:
                 logger.info("%s session=%s offset_ms=%d session_queue=%.3fs",
                             asr_engine.provider, sid, offset_ms, time.monotonic() - queued_at)
-            return await _recognize_segment(request, sample_rate, sid, is_final, th, hotword, offset_ms, speaker_enabled)
+            return await _recognize_segment(
+                request, sample_rate, sid, is_final, th, hotword, offset_ms, speaker_enabled, correction_enabled,
+            )
     except ASRSegmentError as exc:
         logger.warning("%s session=%s offset_ms=%d: %s", asr_engine.provider, sid, offset_ms, exc)
         raise HTTPException(exc.status_code, str(exc)) from exc
@@ -1130,6 +1161,7 @@ async def recognize_pcm(
 async def _recognize_segment(
     request: Request, sample_rate: int, sid: str, is_final: bool,
     th: float, hotword: Optional[str], offset_ms: int, speaker_enabled: bool,
+    llm_correction: bool,
 ) -> RecognizeResponse:
     body = await request.body()
     if len(body) < 256:
@@ -1161,17 +1193,7 @@ async def _recognize_segment(
             sid, spk or "未知", float(best), (hw or "-"), text_raw.strip(),
         )
 
-    # LLM 纠错（可选）
-    text_final = text_raw
-    corrected = False
-    if _asr_llm_correction and llm_corrector and text_raw.strip():
-        try:
-            text_final = await llm_corrector.correct(
-                text_raw, context=spk or ""
-            )
-            corrected = True
-        except Exception:
-            text_final = text_raw
+    text_final, corrected = await _correct_asr_text(text_raw, spk, llm_correction)
 
     stored = None
     if text_final.strip():
@@ -2144,6 +2166,113 @@ async def _release_live_recording(recording_id):
         logger.exception("录音已归档，但清理实时会话失败 id=%s", recording_id)
 
 
+def _import_asr_available():
+    limit = asr_engine.max_concurrent
+    # Leave a connection available for live recording when the provider allows it.
+    return not limit or _segments_pending + _live_stream_requests < max(1, limit - 1)
+
+
+def _import_window_samples():
+    if asr_engine.asr_streaming_enabled:
+        return 15 * SAMPLE_RATE
+    return int(min(_asr_max_segment_sec or 30, max(0.5, _VAD_MAX_SEC)) * SAMPLE_RATE)
+
+
+def _import_voice_intervals(pcm):
+    frame_size = SAMPLE_RATE // 10
+    minimum = int(min(max(0, _VAD_MIN_SEC), max(0.5, _VAD_MAX_SEC)) * SAMPLE_RATE)
+    allowed_gap = max(frame_size, int(SAMPLE_RATE * _VAD_SILENCE_MS / 1000))
+    start = None
+    last_voice = 0
+    for offset in range(0, len(pcm), frame_size):
+        frame = pcm[offset:offset + frame_size]
+        if float(np.sqrt(np.mean(frame * frame))) > max(0, _VAD_SILENCE_THRESH):
+            if start is None:
+                start = offset
+            last_voice = offset + len(frame)
+        elif start is not None and offset + len(frame) - last_voice >= allowed_gap and offset - start >= minimum:
+            yield start, last_voice
+            start = None
+    if start is not None:
+        yield start, last_voice
+
+
+async def _transcribe_import_window(job, pcm, file_offset):
+    intervals = list(_import_voice_intervals(pcm))
+    if not intervals:
+        return []
+    sid = job["recording_id"]
+    speaker_enabled = bool(job["speaker_identification_enabled"])
+    hotword = ((job["hotword"] or _asr_hotword_env).strip() or None) if asr_engine.supports_hotwords else None
+    correction = _llm_correction_for_asr(sid, job["llm_correction"])
+    results = []
+    if asr_engine.asr_streaming_enabled:
+        stream = await asr_engine.create_stream()
+
+        async def sentence(meta, _pcm):
+            start = min(pcm.size, max(0, int(meta["start_ms"] * SAMPLE_RATE // 1000)))
+            end = min(pcm.size, max(start, int(meta["end_ms"] * SAMPLE_RATE // 1000)))
+            results.append((start, end, str(meta["text"] or "")))
+
+        stream.set_callbacks(on_sentence=sentence, retain_pcm=False)
+        try:
+            await stream.start(hotword=hotword)
+            for offset in range(0, pcm.size, SAMPLE_RATE // 5):
+                await stream.feed_pcm16k(pcm[offset:offset + SAMPLE_RATE // 5])
+                await asyncio.sleep(0)
+            await stream.stop()
+            stream.require_complete()
+        finally:
+            await stream.close()
+    else:
+        options = {"is_final": True, "hotword": hotword}
+        if asr_engine.supports_hotwords:
+            options["raise_on_error"] = True
+        for start, end in intervals:
+            raw = await asr_engine.transcribe_segment(pcm[start:end], sid, **options)
+            results.append((start, end, raw))
+    items = []
+    for start, end, raw in sorted(results, key=lambda item: item[:2]):
+        raw = (raw or "").strip()
+        if not raw or end <= start:
+            continue
+        speaker, _, _ = await _speaker_for_transcript(pcm[start:end], sid, job["speaker_threshold"], speaker_enabled)
+        text, corrected = await _correct_asr_text(raw, speaker, correction)
+        start_ms = round((file_offset + start) * 1000 / SAMPLE_RATE)
+        end_ms = round((file_offset + end) * 1000 / SAMPLE_RATE)
+        items.append(TranscriptItem(speaker, text.strip(), raw, corrected, utc_now(),
+                                    start_ms, end_ms, (end - start) / SAMPLE_RATE))
+    return items
+
+
+async def _summarize_import(owner, recording_id):
+    detail = await run_in_threadpool(recordings.detail, owner, recording_id)
+    if detail["summary"]:
+        return
+    version, items = await run_in_threadpool(recordings.transcript, owner, recording_id)
+    if items:
+        summary = await meeting_summarizer.summarize(items, title="录音纪要", allow_fallback=False)
+        await run_in_threadpool(recordings.save_analysis, owner, recording_id, "summary", version, summary)
+
+
+recording_importer = RecordingImporter(
+    recordings, max(1, cfg("recordings.upload_max_bytes", "ECHOPASS_RECORDING_UPLOAD_MAX_BYTES", 256 * 1024 * 1024, int)),
+    window_samples=_import_window_samples, can_transcribe=_import_asr_available,
+    transcribe=_transcribe_import_window, summarize=_summarize_import, reset_asr=asr_engine.reset_session,
+)
+
+
+@app.on_event("startup")
+async def _start_recording_imports():
+    recording_importer.start()
+
+
+@app.on_event("shutdown")
+async def _stop_recording_imports():
+    await recording_importer.stop()
+
+
+app.include_router(recording_import_router(recording_importer, engine.list_speakers))
 app.include_router(recording_router(
     recordings, meeting_summarizer, engine.list_speakers, _export_saved_recording, _release_live_recording,
 ))

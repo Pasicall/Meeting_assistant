@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import re
 import secrets
-from typing import List
+from typing import List, Optional
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import FileResponse
@@ -32,13 +32,17 @@ def recording_owner(connection):
 
 class CreateRecording(BaseModel):
     request_id: str = Field(min_length=16, max_length=128)
-    title: str = Field(min_length=1, max_length=200)
+    title: Optional[str] = Field(default=None, min_length=1, max_length=200)
     participants: List[str] = Field(default_factory=list, max_length=200)
     speaker_identification_enabled: bool = False
 
 
 class CompleteRecording(BaseModel):
     chunk_count: int = Field(ge=1)
+
+
+class RenameRecording(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
 
 
 class RecordingParticipants(BaseModel):
@@ -68,7 +72,7 @@ def recording_router(store, summarizer, list_speakers, export_recording, release
     def create_recording(request: Request, body: CreateRecording, response: Response):
         response.headers["Cache-Control"] = "private, no-store"
         return store.create(
-            recording_owner(request), body.request_id, body.title.strip() or "录音",
+            recording_owner(request), body.request_id, body.title,
             accepted_names(body.participants) if body.speaker_identification_enabled and body.participants else [],
             speaker_identification_enabled=body.speaker_identification_enabled,
         )
@@ -77,6 +81,10 @@ def recording_router(store, summarizer, list_speakers, export_recording, release
     def recording_detail(request: Request, recording_id: str, response: Response):
         response.headers["Cache-Control"] = "private, no-store"
         return store.detail(recording_owner(request), recording_id)
+
+    @router.patch("/{recording_id}")
+    def rename_recording(request: Request, recording_id: str, body: RenameRecording):
+        return {"title": store.rename(recording_owner(request), recording_id, body.title)}
 
     @router.delete("/{recording_id}", status_code=204)
     async def delete_recording(request: Request, recording_id: str):
@@ -90,7 +98,7 @@ def recording_router(store, summarizer, list_speakers, export_recording, release
     @router.put("/{recording_id}/chunks/{sequence}")
     async def upload_chunk(request: Request, recording_id: str, sequence: int):
         owner = recording_owner(request)
-        await run_in_threadpool(store.authorize, owner, recording_id)
+        await run_in_threadpool(store.authorize, owner, recording_id, live=True)
         pcm = bytearray()
         async for part in request.stream():
             if len(pcm) + len(part) > MAX_CHUNK_BYTES:
@@ -120,16 +128,11 @@ def recording_router(store, summarizer, list_speakers, export_recording, release
         version, items = await run_in_threadpool(store.transcript, owner, recording_id)
         if not items:
             raise RecordingError("暂无转录可生成纪要", 400)
-        title_hint = "录音纪要"
         try:
-            summary = await summarizer.summarize(items, title=title_hint, allow_fallback=False)
+            summary = await summarizer.summarize(items, title="录音纪要", allow_fallback=False)
         except AnalysisUnavailable as exc:
             raise RecordingError(str(exc), 502) from exc
-        title = (summary.get("title") or "").strip()
-        return await run_in_threadpool(
-            store.save_analysis, owner, recording_id, "summary", version, summary,
-            title if title and title != title_hint else None,
-        )
+        return await run_in_threadpool(store.save_analysis, owner, recording_id, "summary", version, summary)
 
     @router.post("/{recording_id}/chapters")
     async def recording_chapters(request: Request, recording_id: str):

@@ -27,6 +27,7 @@ from echopass.volc_bigmodel_asr import (
     _parse_response,
     _ws_connect,
 )
+from echopass.asr_errors import ASRSegmentError
 
 logger = logging.getLogger("echopass.volc_bigmodel_stream")
 
@@ -117,6 +118,8 @@ class VolcBigmodelStreamingSession:
         self._closed = False
         self._started = False
         self._stopping = False
+        self._received_end = False
+        self._failed = False
         self._last_partial = ""
 
         self._retain_pcm = True
@@ -263,8 +266,6 @@ class VolcBigmodelStreamingSession:
         await self.close()
 
     async def close(self) -> None:
-        if self._closed:
-            return
         self._closed = True
         if self._recv_task is not None and not self._recv_task.done():
             self._recv_task.cancel()
@@ -275,6 +276,10 @@ class VolcBigmodelStreamingSession:
                 await ws.close()
             except Exception:  # noqa: BLE001
                 pass
+
+    def require_complete(self) -> None:
+        if self._failed or not self._received_end:
+            raise ASRSegmentError(503, "流式转写未完整返回结果")
 
     @staticmethod
     def _extract_partial_text(payload_msg: object, *, has_finalized: bool) -> str:
@@ -342,6 +347,10 @@ class VolcBigmodelStreamingSession:
                 parsed = _parse_response(bytes(raw))
                 code = parsed.get("code", 0)
                 if code and code != 0:
+                    if str(code) in {"20000003", "45000002"}:
+                        self._received_end = True
+                    else:
+                        self._failed = True
                     payload_msg = parsed.get("payload_msg") or {}
                     err_msg = (
                         payload_msg.get("message") if isinstance(payload_msg, dict) else ""
@@ -372,10 +381,12 @@ class VolcBigmodelStreamingSession:
                     )
 
                 if parsed.get("is_last"):
+                    self._received_end = True
                     break
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001
+            self._failed = True
             logger.exception("火山流式接收异常")
         finally:
             self._closed = True

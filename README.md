@@ -2,6 +2,8 @@
 
 **自部署的实时语音会议助手** — 浏览器录音，自动转写、识别说话人、生成 AI 纪要和章节，支持语音唤醒与会中问答。
 
+工作台支持上传 WAV、MP3、M4A 和 AAC 到录音库。单文件最长 6 小时，默认大小上限为 256 MiB，可通过 `recordings.upload_max_bytes` 或 `ECHOPASS_RECORDING_UPLOAD_MAX_BYTES` 调整。使用反向代理时，其请求体上限也应覆盖此设置。Docker 镜像已包含 FFmpeg，本机部署需确保启动服务时 `ffmpeg -version` 可执行。
+
 > 在线 Demo：[https://8.130.124.121:8765](https://8.130.124.121:8765/)（自签 HTTPS，需点「高级 → 继续访问」；服务器配置较低，首次访问可能稍慢）
 
 ![EchoPass 界面预览](docs/assets/echopass-ui-screenshot.png)

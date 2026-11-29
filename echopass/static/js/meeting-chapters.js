@@ -28,7 +28,7 @@
     const chapters = state.chaptersData || [];
     if (!chapters.length) {
       box.innerHTML = '<p class="summary-placeholder">' + (state.chaptersInFlight ? "正在分析转录…"
-        : !state.transcriptLines?.length ? "有转录后即可生成章节"
+        : !state.transcriptLines?.length ? (state.source === "upload" && state.saved_at ? "暂无转录可生成章节" : "有转录后即可生成章节")
         : state.chaptersGeneratedAt ? "暂无可显示的章节" : "生成后可从这里跳转到对应原文") + "</p>";
       return;
     }
@@ -88,8 +88,9 @@
     if (idx < 0 && startMs !== null) {
       idx = lines.findIndex((line) => Number.isFinite(line.start_ms) && line.start_ms >= startMs);
     }
-    if (state.audio_url && startMs !== null) ctx.seekAudioTo(startMs / 1000);
-    ctx.scrollTranscriptToLineIdx(idx < 0 ? Math.max(0, lines.length - 1) : idx);
+    const followsAudio = Boolean(state.audio_url && startMs !== null);
+    if (followsAudio) ctx.seekAudioTo(startMs / 1000);
+    ctx.scrollTranscriptToLineIdx(idx < 0 ? Math.max(0, lines.length - 1) : idx, followsAudio);
   }
 
   window.EchoPassChapters = {

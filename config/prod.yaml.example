@@ -27,6 +27,8 @@ assistant:
 # 可用 ECHOPASS_RECORDINGS_DIR 指定其他路径。
 recordings:
   data_dir: ""
+  # 上传录音的单文件上限（字节），也可用 ECHOPASS_RECORDING_UPLOAD_MAX_BYTES 设置。
+  upload_max_bytes: 268435456
 
 meeting:
   # 会议录音前端 VAD 默认值（/api/health 下发，设置抽屉可覆盖）

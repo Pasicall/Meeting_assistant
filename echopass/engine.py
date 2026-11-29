@@ -657,10 +657,10 @@ class StreamingASREngine:
 
     async def transcribe_segment(
         self, pcm_16k: np.ndarray, session_id: str, *,
-        is_final: bool = False, hotword: Optional[str] = None,
+        is_final: bool = False, hotword: Optional[str] = None, raise_on_error: bool = False,
     ) -> str:
         return await asyncio.get_running_loop().run_in_executor(
-            None, partial(self.transcribe_chunk, pcm_16k, session_id, is_final, hotword),
+            None, partial(self.transcribe_chunk, pcm_16k, session_id, is_final, hotword, raise_on_error=raise_on_error),
         )
 
     def reset_session(self, session_id: str) -> None:
@@ -675,6 +675,8 @@ class StreamingASREngine:
         session_id: str,
         is_final: bool = False,
         hotword: Optional[str] = None,
+        *,
+        raise_on_error: bool = False,
     ) -> str:
         """16kHz float32 单声道波形 → 带标点文本。
 
@@ -707,6 +709,8 @@ class StreamingASREngine:
                     #   - ConnectionClosed / timed out 字样
                     # 其他错误码仍走 WARNING 便于排障。
                     low = msg.lower()
+                    if raise_on_error and not any(code in low for code in ("code=1013", "code=20000003", "code=45000002")):
+                        raise
                     is_silent = (
                         not msg
                         or "code=1013" in msg

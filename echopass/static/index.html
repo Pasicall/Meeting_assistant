@@ -16,21 +16,46 @@
 </head>
 <body>
   <div class="app-shell" id="appShell">
-    <aside class="meeting-sidebar" aria-label="录音导航">
+    <div class="mobile-toolbar">
+      <button class="control icon-btn" id="btnLibraryOpen" type="button" aria-controls="libraryDrawer" aria-expanded="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        <span>录音库</span><span id="mobileCaptureStatus" hidden></span>
+      </button>
+      <span class="mobile-brand">EchoPass</span>
+    </div>
+    <aside class="meeting-sidebar" id="recordingSidebar" aria-label="录音导航">
       <div class="brand">
         <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
         <span>EchoPass</span>
+        <button class="control icon-btn drawer-close" id="btnLibraryClose" type="button" aria-label="关闭录音库" hidden>×</button>
       </div>
-      <button class="control primary new-recording" id="btnRecStart" type="button"><span aria-hidden="true">＋</span><span id="recStartLabel">新建录音</span></button>
+      <div class="recording-entry">
+        <button class="control primary new-recording" id="btnRecStart" type="button"><span id="recStartIcon" aria-hidden="true">＋</span><span id="recStartLabel">新建录音</span></button>
+        <button class="control" id="btnImportRecording" type="button" aria-label="上传录音" aria-haspopup="dialog">上传录音</button>
+      </div>
+      <p id="recordError" class="feedback-error" role="alert" hidden></p>
       <section class="recording-library" aria-labelledby="recordingListHeading">
-        <h2 class="sidebar-heading" id="recordingListHeading">录音列表</h2>
+        <h2 class="sr-only" id="recordingListHeading">录音列表</h2>
+        <div class="library-search">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="5.5"/><path d="m14 14 5 5"/></svg>
+          <input type="search" id="recordingSearch" placeholder="搜索录音" aria-label="搜索录音" />
+        </div>
+        <div id="captureReturnHome">
+          <button class="control capture-return" id="btnReturnToCapture" type="button" hidden>
+            <span class="capture-return-action">返回录音</span>
+            <span class="mono" id="captureReturnTimer"></span>
+          </button>
+        </div>
         <div id="recordingList" class="recording-list"></div>
       </section>
+      <div class="sidebar-footer">
+        <button class="control" id="btnOpenSettings" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="drawer">设置</button>
+      </div>
     </aside>
 
     <main class="meeting-main">
       <header class="meeting-header">
-        <div class="meeting-heading">
+        <div class="workbench-inner meeting-heading">
           <div class="recording-title-block">
             <h1 id="meetingTitle">录音</h1>
             <p id="recordingMetadata" class="recording-metadata"></p>
@@ -39,60 +64,147 @@
             <summary class="control icon-btn more-button" aria-label="更多录音操作" title="更多录音操作"><span aria-hidden="true">···</span></summary>
             <div class="menu-items">
               <button type="button" id="btnCopyTranscript" disabled>复制转录</button>
-              <button type="button" id="btnExportMd" disabled>导出录音资料（ZIP）</button>
-              <button type="button" class="danger" id="btnDeleteRecording" aria-haspopup="dialog" disabled>删除录音</button>
+              <button type="button" id="btnRawTranscript" aria-pressed="false">查看识别原文</button>
+              <button type="button" class="control secondary" id="btnExportMd" aria-describedby="transcriptSourceNote" disabled>导出录音资料（ZIP）</button>
+              <p id="transcriptSourceNote" class="setting-note" hidden>ZIP 使用服务器转录。</p>
             </div>
           </details>
-        </div>
-        <div class="recording-area">
-          <div class="record-actions" id="recControls">
-            <span class="rec-status" id="recStatus" role="status" hidden></span>
-            <span class="rec-timer mono" id="recTimer" hidden>00:00:00</span>
-            <button class="control" id="btnReturnToCapture" type="button" hidden></button>
-            <button class="control" id="btnRetrySave" type="button" hidden>重试保存</button>
-            <button class="control" id="btnRecPause" type="button" hidden>暂停</button>
-            <button class="control danger" id="btnRecStop" type="button" hidden>结束</button>
-            <button class="control" id="btnOpenSettings" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="drawer">设置</button>
-          </div>
-          <div id="chatWakeState" class="wake-status" hidden></div>
-          <div id="recordError" class="feedback-error" role="alert" hidden></div>
-          <div id="recordingSaveError" class="feedback-error" role="alert" hidden></div>
         </div>
       </header>
 
       <div class="view-bar">
-        <div class="tab-bar" role="tablist" aria-label="录音视图">
-          <button type="button" class="tab-btn" id="tabTranscript" data-tab="transcript" role="tab" aria-controls="paneTranscript" aria-selected="true">转录原文</button>
-          <button type="button" class="tab-btn" id="tabSummary" data-tab="summary" role="tab" aria-controls="paneSummary" aria-selected="false" tabindex="-1">AI 纪要</button>
-          <button type="button" class="tab-btn" id="tabChapters" data-tab="chapters" role="tab" aria-controls="paneChapters" aria-selected="false" tabindex="-1">章节</button>
-          <button type="button" class="tab-btn" id="tabSpeakers" data-tab="speakers" hidden role="tab" aria-controls="paneSpeakers" aria-selected="false" tabindex="-1">发言人</button>
+        <div class="workbench-inner view-bar-inner">
+          <div class="tab-bar" id="transcriptTabs" role="tablist" aria-label="转录视图">
+            <button type="button" class="tab-btn" id="tabTranscript" data-tab="transcript" role="tab" aria-controls="paneTranscript" aria-selected="true">转录原文</button>
+            <button type="button" class="tab-btn" id="tabSpeakers" data-tab="speakers" hidden role="tab" aria-controls="paneSpeakers" aria-selected="false" tabindex="-1">发言人</button>
+          </div>
+          <div class="view-actions">
+            <button class="control icon-btn" id="btnTranscriptSearch" type="button" aria-label="搜索转录" title="搜索转录" aria-controls="transcriptTools" aria-expanded="false">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="5.5"/><path d="m14 14 5 5"/></svg>
+            </button>
+            <button class="control icon-btn" id="btnToolsOpen" type="button" aria-label="打开会议工具" title="打开会议工具" aria-controls="toolsSidebar" aria-expanded="false" hidden>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M14 5v14"/></svg>
+            </button>
+          </div>
         </div>
-        <button class="control" id="btnChatOpen" type="button" aria-haspopup="dialog" aria-controls="chatDrawer" aria-expanded="false">问答</button>
       </div>
 
       <div class="view-content">
         <section class="tab-pane transcript-pane" id="paneTranscript" role="tabpanel" aria-labelledby="tabTranscript">
-          <div class="transcript-tools">
-            <details class="action-menu" id="transcriptMenu">
-              <summary class="control icon-btn more-button" aria-label="转录视图选项" title="转录视图选项"><span aria-hidden="true">&middot;&middot;&middot;</span></summary>
-              <div class="menu-items">
-                <button type="button" id="btnToggleRaw" aria-pressed="false">显示原始识别文本</button>
+          <div class="transcript-tools" id="transcriptTools" hidden>
+            <div class="workbench-inner transcript-search" role="search" aria-label="搜索转录">
+              <div class="transcript-search-field">
+                <input id="transcriptSearch" type="search" aria-label="搜索转录" placeholder="搜索转录" autocomplete="off" />
+                <button class="control" id="btnClearTranscriptSearch" type="button" aria-label="清空搜索" hidden>×</button>
               </div>
-            </details>
+              <div class="transcript-search-navigation" id="transcriptSearchNavigation" hidden>
+                <button class="control" id="btnPreviousTranscriptMatch" type="button" disabled>上一处</button>
+                <button class="control" id="btnNextTranscriptMatch" type="button" disabled>下一处</button>
+                <span id="transcriptSearchStatus" class="transcript-search-status" role="status"></span>
+              </div>
+            </div>
           </div>
           <div class="scroll-pane transcript-scroll" id="transcriptScroll" tabindex="0" aria-label="转录正文">
-            <div class="transcript-column">
+            <div class="workbench-inner transcript-column">
+              <section id="importProgress" class="import-progress" aria-label="录音导入进度" hidden>
+                <p id="importStage" role="status"></p>
+                <progress id="importMeter" max="1" aria-label="导入进度" hidden></progress>
+                <p class="feedback-error" id="importProgressError" hidden></p>
+                <p class="setting-note" id="importProcessedRange" hidden></p>
+                <div class="import-actions">
+                  <button class="control" id="btnChooseImportAgain" type="button" hidden>重新选择文件</button>
+                  <button class="control" id="btnRetryTranscriptImport" type="button" hidden>重试转写</button>
+                  <button class="control" id="btnImportAudioOnly" type="button" hidden>仅保存音频</button>
+                  <button class="control danger" id="btnCancelImportTask" type="button" hidden>取消导入</button>
+                </div>
+              </section>
               <ul id="segmentErrors" class="segment-errors" aria-label="转写失败片段" aria-live="polite" hidden></ul>
+              <p id="rawTranscriptStatus" class="setting-note raw-transcript-status" hidden>识别原文<button type="button" class="control" id="btnExitRawTranscript">返回校订文本</button></p>
+              <details id="unmatchedEdits" class="transcript-drafts" hidden>
+                <summary>查看失去对应段落的校订草稿</summary>
+                <div id="unmatchedEditTexts"></div>
+              </details>
               <div id="transcriptList"></div>
-              <p id="transcriptStatus" class="transcript-status" hidden></p>
+              <p id="transcriptStatus" class="transcript-status" hidden>等待转录</p>
               <div class="transcript-empty" id="transcriptEmpty">
                 <div class="empty-icon" aria-hidden="true"><span class="document-icon"></span></div>
                 <p id="transcriptEmptyText">点击左侧「新建录音」开始</p>
               </div>
             </div>
           </div>
-          <button type="button" class="control back-to-latest" id="btnLatest" hidden>回到最新 <span aria-hidden="true">↓</span></button>
+          <div class="transcript-follow-actions" hidden>
+            <button type="button" class="control" id="btnLatest" hidden>回到最新 <span aria-hidden="true">↓</span></button>
+            <button type="button" class="control" id="btnBackToPlayback" hidden>回到播放位置</button>
+          </div>
         </section>
+        <section class="tab-pane scroll-pane content-pane" id="paneSpeakers" role="tabpanel" aria-labelledby="tabSpeakers" tabindex="0" hidden>
+          <div class="workbench-inner speakers-stats" id="speakersStats"></div>
+        </section>
+      </div>
+
+      <footer class="capture-bar" id="captureBar" aria-label="录音控制" hidden>
+        <div class="capture-state">
+          <span class="rec-status" id="recStatus" role="status" tabindex="-1"></span>
+          <span class="rec-timer mono" id="recTimer" hidden>00:00:00</span>
+        </div>
+        <div class="capture-input" id="captureInput" hidden>
+          <div class="capture-input-label">
+            <span>麦克风输入</span>
+            <span class="capture-input-quality" id="captureInputQuality" role="status"></span>
+          </div>
+          <div class="capture-wave">
+            <span id="captureInputWaiting">等待麦克风输入</span>
+            <canvas id="captureWaveform" aria-hidden="true" hidden></canvas>
+          </div>
+        </div>
+        <div class="capture-actions" id="captureActions" hidden>
+          <button class="control" id="btnRetrySave" type="button" hidden>重试保存</button>
+          <button class="control" id="btnRecPause" type="button" hidden>暂停</button>
+          <button class="control danger" id="btnRecStop" type="button" hidden>结束录音</button>
+        </div>
+        <div id="chatWakeState" class="wake-status" hidden></div>
+        <p id="captureUploadWarning" class="feedback-error" role="alert" hidden></p>
+        <p id="recordingSaveError" class="feedback-error" role="alert" hidden></p>
+      </footer>
+      <footer class="player" id="audioPlayer" aria-label="录音回放" hidden>
+        <div class="audio-controls">
+          <button class="control audio-skip" id="btnAudioBack15" type="button" aria-label="后退 15 秒" title="后退 15 秒" disabled>−15</button>
+          <button class="control primary audio-play" id="btnAudioPlay" type="button" aria-label="播放" disabled>
+            <svg class="play-symbol" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 11 7-11 7z"/></svg>
+            <svg class="pause-symbol" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h4v14H7zm6 0h4v14h-4z"/></svg>
+          </button>
+          <button class="control audio-skip" id="btnAudioFwd15" type="button" aria-label="前进 15 秒" title="前进 15 秒" disabled>+15</button>
+          <div class="audio-timeline">
+            <span class="mono" id="audioCur">00:00</span>
+            <div class="audio-progress" id="audioProgress">
+              <div class="track" aria-hidden="true"><div class="fill" id="audioFill"></div></div>
+              <canvas id="waveform" aria-hidden="true" hidden></canvas>
+              <input type="range" id="audioRange" aria-label="播放进度" min="0" max="1000" step="1" value="0" disabled />
+            </div>
+            <span class="mono" id="audioDur">00:00</span>
+          </div>
+          <details class="action-menu audio-speed-menu" id="audioSpeedMenu">
+            <summary class="control" id="btnAudioSpeed" aria-label="播放速度 1 倍">1.0x ▾</summary>
+            <div class="menu-items" id="audioSpeedChoices" aria-label="播放倍速"></div>
+          </details>
+        </div>
+        <audio id="sessionAudio" preload="metadata"></audio>
+      </footer>
+    </main>
+
+    <aside class="tools-sidebar" id="toolsSidebar" aria-label="会议工具" hidden>
+      <header class="tools-header">
+        <div class="tab-bar" id="toolsTabs" role="tablist" aria-label="会议工具">
+          <button type="button" class="tab-btn" id="tabSummary" data-tab="summary" role="tab" aria-controls="paneSummary" aria-selected="true">AI 纪要</button>
+          <button type="button" class="tab-btn" id="tabChapters" data-tab="chapters" role="tab" aria-controls="paneChapters" aria-selected="false" tabindex="-1">章节</button>
+          <button type="button" class="tab-btn" id="btnChatOpen" data-tab="chat" role="tab" aria-controls="chatDrawer" aria-selected="false" tabindex="-1">问答</button>
+        </div>
+        <button class="control icon-btn" id="btnToolsClose" type="button" aria-label="收起会议工具" title="收起会议工具">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6m9-12v12"/></svg>
+        </button>
+      </header>
+      <p class="tools-source setting-note" id="toolsSourceNote" hidden>纪要、章节和问答使用服务器转录。</p>
+      <div class="tools-content">
         <section class="tab-pane scroll-pane content-pane" id="paneSummary" role="tabpanel" aria-labelledby="tabSummary" tabindex="0" hidden>
           <div class="pane-inner">
             <div class="pane-toolbar" id="summaryToolbar">
@@ -116,57 +228,92 @@
             <div class="chapter-list" id="chapterList"></div>
           </div>
         </section>
-        <section class="tab-pane scroll-pane content-pane" id="paneSpeakers" role="tabpanel" aria-labelledby="tabSpeakers" tabindex="0" hidden>
-          <div class="pane-inner speakers-stats" id="speakersStats"></div>
+        <section class="workbench-chat" id="chatDrawer" role="tabpanel" aria-labelledby="btnChatOpen" hidden>
+          <div class="chat-scope"><span id="chatScopeLabel">询问这条录音</span><button class="control" id="btnChatClear" type="button">清空对话</button></div>
+          <div class="chat-messages">
+            <div class="chat-history" id="chatHistory" tabindex="0" aria-label="对话记录"></div>
+            <button class="control chat-back-to-latest" id="btnLatestChatReply" type="button" hidden>回到最新回复</button>
+          </div>
+          <p id="chatVoiceStatus" class="chat-voice-status" role="status" hidden></p>
+          <div class="chat-input-bar">
+            <input type="text" id="chatInput" aria-label="输入问题" placeholder="输入关于这条录音的问题" autocomplete="off" />
+            <button class="control chat-mic-btn" id="btnChatMic" type="button" title="语音输入" aria-pressed="false">语音</button>
+            <button class="control" id="chatSend" type="button">发送</button>
+          </div>
         </section>
       </div>
-
-      <footer class="player" id="audioPlayer" aria-label="录音回放" hidden>
-        <div class="audio-controls">
-          <button class="control" id="btnAudioPlay" type="button" disabled>播放</button>
-          <button class="control audio-skip" id="btnAudioBack15" type="button" aria-label="后退 15 秒" title="后退 15 秒" disabled>−15 <span>秒</span></button>
-          <button class="control audio-skip" id="btnAudioFwd15" type="button" aria-label="前进 15 秒" title="前进 15 秒" disabled>+15 <span>秒</span></button>
-          <span class="mono" id="audioCur">00:00</span>
-          <div class="audio-progress">
-            <div class="track" aria-hidden="true"><div class="fill" id="audioFill"></div></div>
-            <input type="range" id="audioRange" aria-label="播放进度" min="0" max="1000" step="1" value="0" disabled />
-          </div>
-          <span class="mono" id="audioDur">00:00</span>
-          <button class="control" id="btnAudioSpeed" type="button" aria-label="播放速度 1 倍" disabled>1×</button>
-          <button class="control" id="btnAudioDetails" type="button" aria-controls="audioDetails" aria-expanded="false">波形</button>
-        </div>
-        <div class="waveform-wrap" id="audioDetails" hidden>
-          <canvas id="waveform" role="img" aria-label="录音波形"></canvas>
-        </div>
-        <audio id="sessionAudio" preload="metadata"></audio>
-      </footer>
-    </main>
+    </aside>
   </div>
 
-  <dialog class="delete-dialog" id="deleteRecordingDialog" aria-labelledby="deleteRecordingTitle" aria-describedby="deleteRecordingDescription">
+  <dialog class="workbench-drawer library-drawer" id="libraryDrawer" aria-label="录音库"></dialog>
+  <dialog class="workbench-drawer tools-drawer" id="toolsDrawer" aria-label="会议工具"></dialog>
+
+  <div class="menu-items recording-actions-menu" id="recordingActionsMenu" popover>
+    <button type="button" id="btnRenameRecording" aria-haspopup="dialog">重命名</button>
+    <button type="button" class="danger" id="btnDeleteRecording" aria-haspopup="dialog">删除录音</button>
+  </div>
+
+  <div class="menu-items recording-actions-menu" id="paragraphActions" popover>
+    <button type="button" id="btnEditParagraph">编辑文字</button>
+  </div>
+
+  <dialog class="recording-dialog transcript-edit-dialog" id="transcriptEditDialog" aria-labelledby="transcriptEditTitle">
+    <form id="transcriptEditForm">
+      <h2 id="transcriptEditTitle">编辑文字</h2>
+      <p class="setting-note" id="transcriptEditNote">校订保存在此浏览器，纪要和导出使用服务器转录。</p>
+      <p class="setting-note" id="transcriptEditConflict" hidden></p>
+      <details id="transcriptEditCurrent" hidden><summary>查看当前段落</summary><p></p></details>
+      <label for="transcriptEditText">段落文字</label>
+      <textarea id="transcriptEditText" rows="6" required aria-describedby="transcriptEditNote transcriptEditConflict"></textarea>
+      <p class="feedback-error" id="transcriptEditError" role="alert" hidden></p>
+      <div class="recording-dialog-actions">
+        <button class="control" id="btnCancelTranscriptEdit" type="button">取消</button>
+        <button class="control primary" id="btnSaveTranscriptEdit" type="submit">保存校订</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="recording-dialog" id="importRecordingDialog" aria-labelledby="importRecordingTitle">
+    <form id="importRecordingForm">
+      <h2 id="importRecordingTitle">上传录音</h2>
+      <p class="setting-note" id="importLimits"></p>
+      <label for="importFile">音频文件</label>
+      <input type="file" id="importFile" accept=".wav,.mp3,.m4a,.aac,audio/wav,audio/mpeg,audio/mp4,audio/aac" />
+      <p class="setting-note" id="importFileInfo" hidden></p>
+      <div id="importTitleField">
+        <label for="importNameInput">录音名称</label>
+        <input type="text" id="importNameInput" maxlength="200" />
+      </div>
+      <p class="setting-note" id="importPreferences"></p>
+      <p class="feedback-error" id="importDialogError" role="alert" hidden></p>
+      <div class="recording-dialog-actions">
+        <button class="control" id="btnCancelImport" type="button">取消</button>
+        <button class="control primary" id="btnConfirmImport" type="submit" disabled>开始导入</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="recording-dialog" id="renameRecordingDialog" aria-labelledby="renameRecordingTitle">
+    <form id="renameRecordingForm">
+      <h2 id="renameRecordingTitle">重命名录音</h2>
+      <label for="recordingNameInput">录音名称</label>
+      <input type="text" id="recordingNameInput" maxlength="200" required autofocus />
+      <p class="feedback-error" id="renameRecordingError" role="alert" hidden></p>
+      <div class="recording-dialog-actions">
+        <button type="button" class="control" id="btnCancelRenameRecording">取消</button>
+        <button type="submit" class="control primary" id="btnConfirmRenameRecording">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="recording-dialog" id="deleteRecordingDialog" aria-labelledby="deleteRecordingTitle" aria-describedby="deleteRecordingDescription">
     <h2 id="deleteRecordingTitle">删除录音？</h2>
     <p class="delete-recording-name" id="deleteRecordingName"></p>
     <p id="deleteRecordingDescription">音频、转录、纪要、章节和问答会一起删除。此操作无法撤销。</p>
     <p class="feedback-error" id="deleteRecordingError" role="alert" hidden></p>
-    <div class="delete-dialog-actions">
+    <div class="recording-dialog-actions">
       <button type="button" class="control" id="btnCancelDeleteRecording" autofocus>取消</button>
       <button type="button" class="control danger" id="btnConfirmDeleteRecording">删除录音</button>
-    </div>
-  </dialog>
-
-  <dialog class="drawer chat-drawer" id="chatDrawer" aria-labelledby="chatTitle">
-    <header class="drawer-header">
-      <h2 id="chatTitle">问答</h2>
-      <button class="control" id="btnChatClear" type="button">清空对话</button>
-      <button class="control icon-btn" id="btnChatClose" type="button" aria-label="关闭问答" title="关闭问答">×</button>
-    </header>
-    <div class="chat-scope" id="chatScopeLabel">询问这条录音</div>
-    <div class="chat-history" id="chatHistory" tabindex="0" aria-label="对话记录"></div>
-    <p id="chatVoiceStatus" class="chat-voice-status" role="status" hidden></p>
-    <div class="chat-input-bar">
-      <input type="text" id="chatInput" aria-label="输入问题" placeholder="输入关于这条录音的问题" autocomplete="off" />
-      <button class="control chat-mic-btn" id="btnChatMic" type="button" title="语音输入" aria-pressed="false">语音</button>
-      <button class="control" id="chatSend" type="button">发送</button>
     </div>
   </dialog>
 
@@ -202,6 +349,27 @@
         </div>
       </section>
       <section class="drawer-section">
+        <label class="setting-switch">
+          <input type="checkbox" role="switch" id="llmCorrectionSwitch" aria-describedby="llmCorrectionDescription" disabled />
+          LLM纠错
+        </label>
+        <p class="setting-note" id="llmCorrectionDescription">正在读取服务配置…</p>
+      </section>
+
+      <section class="drawer-section" aria-labelledby="termsTitle">
+        <h3 id="termsTitle">术语表</h3>
+        <form id="termsForm">
+          <label for="termsRules">每行填写一条，格式为「识别写法 → 标准写法」</label>
+          <textarea id="termsRules" rows="4" placeholder="斯提姆 → Steam"></textarea>
+          <label for="termsPreview">预览文本</label>
+          <input id="termsPreview" type="text" value="在斯提姆启动黑神话悟空。" />
+          <p class="setting-note" id="termsPreviewResult" role="status"></p>
+          <p class="feedback-error" id="termsError" role="alert" hidden></p>
+          <button class="control secondary" type="submit">保存术语表</button>
+        </form>
+      </section>
+
+      <section class="drawer-section">
         <h3>服务状态</h3>
         <div class="health-grid" id="healthGrid"></div>
         <div class="row" style="margin-top:0.6rem;">
@@ -215,7 +383,7 @@
 
       <section class="drawer-section" aria-labelledby="speakerSettingsTitle">
         <h3 id="speakerSettingsTitle">说话人识别</h3>
-        <label class="speaker-switch">
+        <label class="setting-switch">
           <input type="checkbox" role="switch" id="speakerIdentificationSwitch"
                  aria-describedby="speakerIdentificationDescription" />
           为新录音识别说话人
@@ -296,6 +464,8 @@
   <script src="/js/ui-theme.js"></script>
   <script src="/js/meeting-chapters.js"></script>
   <script src="/js/recording-audio.js"></script>
+  <script src="/js/capture-waveform.js"></script>
+  <script src="/js/workbench-transcript.js"></script>
   <script>
     // ═══════════════════════════════════════════════════
     // 0) 基础工具
@@ -539,15 +709,18 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       meetingSegments: null,
       asrHotwords: false,
       midTab: 'transcript',
-      showRaw: false,
+      toolsTab: 'summary',
+      rawTranscript: false,
+      searchExpanded: false,
       followTranscript: true,
+      followPlayback: true,
+      transcriptScrollTop: 0,
       locatedLineIdx: -1,
       summaryAuto: true,
       audioUrl: null,
       audioPlayRates: [1, 1.25, 1.5, 2],
       audioPlayRateIdx: 0,
       audioSeeking: false,
-      waveformCtx: null,
       activeLineIdx: -1,
     };
     const MAX_RECORD_SEC = 6 * 60 * 60;
@@ -568,32 +741,38 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       const recording = {
         transcriptLines: [], chatMessages: [], segmentErrors: [],
         participants: [], partial: '', chatDraft: '', loaded: false,
+        chatFollow: true, chatHasNewReply: false, chatScrollTop: 0,
         ...metadata,
       };
       state.recordings.set(recording.id, recording);
       return recording;
     }
 
-    function dateLabel(value, short = false) {
+    function timeLabel(date) {
+      return pad2(date.getHours()) + ':' + pad2(date.getMinutes());
+    }
+
+    function dateLabel(value) {
       const date = new Date(value);
-      const time = pad2(date.getHours()) + ':' + pad2(date.getMinutes());
-      if (short) {
-        const today = new Date();
-        const yesterday = new Date(today);
-        yesterday.setDate(today.getDate() - 1);
-        if (date.toDateString() === today.toDateString()) return '今天 ' + time;
-        if (date.toDateString() === yesterday.toDateString()) return '昨天 ' + time;
-      }
-      return date.getFullYear() + '-' + pad2(date.getMonth() + 1) + '-' + pad2(date.getDate()) + ' ' + time;
+      return date.getFullYear() + '-' + pad2(date.getMonth() + 1) + '-' + pad2(date.getDate()) + ' ' + timeLabel(date);
+    }
+
+    function displayTitle(recording) {
+      const title = (recording.title || '').trim();
+      if (title && !/^(?:自动)?(?:标题生成|生成标题|命名)失败[。！!]?$/.test(title)) return title;
+      return '未命名录音 · ' + timeLabel(new Date(recording.created_at));
     }
 
     function durationLabel(seconds) {
       if (seconds > 0 && seconds < 1) return '不足 1 秒';
       const sec = Math.max(0, Math.floor(seconds || 0));
-      return (sec >= 60 ? Math.floor(sec / 60) + ' 分 ' : '') + (sec % 60) + ' 秒';
+      const hours = Math.floor(sec / 3600);
+      const minutes = Math.floor(sec / 60) % 60;
+      return (hours ? hours + ' 小时 ' : '') + (hours || minutes ? minutes + ' 分 ' : '') + (sec % 60) + ' 秒';
     }
 
     function recordingStatus(recording) {
+      if (recording.source === 'upload') return importStatusLabel(recording);
       return {
         recording: '录音中', paused: '已暂停', saving: '保存中',
         failed: '待重试', incomplete: '未完成', saved: '已保存',
@@ -602,62 +781,105 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
 
     function renderRecordingList() {
       const list = $('recordingList');
-      const focused = document.activeElement?.dataset.recordingId;
-      const recordings = [...state.recordings.values()].sort((a, b) =>
-        b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id),
-      );
-      const buttons = new Map([...list.querySelectorAll('button[data-recording-id]')].map((button) => [button.dataset.recordingId, button]));
-      if (!recordings.length) {
-        list.innerHTML = '<p class="recording-list-empty">暂无录音</p>';
-        return;
-      }
-      for (const [id, button] of buttons) {
-        if (!state.recordings.has(id)) button.remove();
-      }
-      list.querySelector('.recording-list-empty')?.remove();
-      for (const [index, recording] of recordings.entries()) {
-        let button = buttons.get(recording.id);
-        if (!button) {
-          button = document.createElement('button');
-          button.type = 'button';
-          button.dataset.recordingId = recording.id;
-          button.className = 'recording-item';
-          button.innerHTML = '<span class="recording-item-title"></span><span class="recording-item-meta"></span>';
+      const focused = document.activeElement;
+      const search = $('recordingSearch').value.trim().toLocaleLowerCase();
+      const recordings = [...state.recordings.values()].filter(recording =>
+        displayTitle(recording).toLocaleLowerCase().includes(search),
+      ).sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id));
+      const rows = new Map([...list.querySelectorAll('[data-recording-row]')].map(row => [row.dataset.recordingRow, row]));
+      const groups = new Map([...list.querySelectorAll('.recording-group')].map(group => [group.dataset.day, group]));
+      const back = $('btnReturnToCapture');
+      const today = new Date();
+      const yesterday = new Date(today);
+      yesterday.setDate(today.getDate() - 1);
+      const counts = new Map();
+      const retained = new Set(recordings.map(recording => recording.id));
+      let returnHome = $('captureReturnHome');
+      for (const recording of recordings) {
+        const date = new Date(recording.created_at);
+        const day = date.toDateString() === today.toDateString() ? '今天' :
+          date.toDateString() === yesterday.toDateString() ? '昨天' : '更早';
+        let group = groups.get(day);
+        if (!group) {
+          group = document.createElement('section');
+          group.className = 'recording-group';
+          group.dataset.day = day;
+          const heading = document.createElement('h3');
+          heading.textContent = day;
+          group.append(heading);
+          groups.set(day, group);
         }
-        if (list.children[index] !== button) list.insertBefore(button, list.children[index] || null);
-        const selected = state.selected === recording;
-        if (selected) button.setAttribute('aria-current', 'true');
+        if (!counts.has(day)) {
+          const position = list.children[counts.size];
+          if (position !== group) list.insertBefore(group, position || null);
+          counts.set(day, 1);
+        }
+        const position = counts.get(day);
+        counts.set(day, position + 1);
+
+        let row = rows.get(recording.id);
+        if (!row) {
+          row = document.createElement('div');
+          row.className = 'recording-row';
+          row.dataset.recordingRow = recording.id;
+          row.innerHTML = '<button type="button" class="recording-item">' +
+            '<span class="recording-item-title"></span><span class="recording-item-meta"></span>' +
+            '<span class="recording-item-progress" hidden></span></button>' +
+            '<button type="button" class="control icon-btn more-button recording-more" ' +
+            'popovertarget="recordingActionsMenu" aria-expanded="false"><span aria-hidden="true">···</span></button>';
+          row.firstElementChild.dataset.recordingId = recording.id;
+        }
+        if (group.children[position] !== row) group.insertBefore(row, group.children[position] || null);
+        const [button, more] = row.children;
+        const title = displayTitle(recording);
+        more.setAttribute('aria-label', title + '的录音操作');
+        if (state.selected === recording) button.setAttribute('aria-current', 'true');
         else button.removeAttribute('aria-current');
-        button.querySelector('.recording-item-title').textContent = recording.title;
-        const suffix = recording.status === 'saved' ? '' : ' · ' + recordingStatus(recording);
+        button.querySelector('.recording-item-title').textContent = title;
+        button.title = title;
         button.querySelector('.recording-item-meta').textContent =
-          dateLabel(recording.created_at, true) + ' · ' + durationLabel(recording.duration_sec) + suffix;
+          timeLabel(date) + ' · ' + durationLabel(recording.duration_sec);
+        const progress = button.querySelector('.recording-item-progress');
+        const status = recording.status !== 'saved' || recording.importReadyUntil > Date.now() ? recordingStatus(recording) : '';
+        progress.hidden = !status;
+        if (status) progress.textContent = status;
+        if (recording === state.capture) returnHome = row;
       }
-      if (focused && document.activeElement === document.body) {
-        list.querySelector('[data-recording-id="' + focused + '"]')?.focus({ preventScroll: true });
+      if (back.parentElement !== returnHome) returnHome.append(back);
+      for (const [id, row] of rows) if (!retained.has(id)) row.remove();
+      for (const [day, group] of groups) if (!counts.has(day)) group.remove();
+      let empty = list.querySelector('.recording-list-empty');
+      if (!recordings.length) {
+        if (!empty) {
+          empty = document.createElement('p');
+          empty.className = 'recording-list-empty';
+          list.append(empty);
+        }
+        empty.textContent = search ? '没有匹配的录音' : '暂无录音';
+      } else {
+        empty?.remove();
       }
+      if (list.contains(focused) && document.activeElement === document.body) focused.focus({ preventScroll: true });
     }
 
     function renderRecordingHeader() {
       const recording = state.selected;
-      $('meetingTitle').textContent = recording?.title || '录音';
+      const hasCaptureBar = !state.audioUrl && (recording === state.capture || recording?.saving);
+      $('meetingTitle').textContent = recording ? displayTitle(recording) : '录音';
+      $('meetingTitle').title = recording ? displayTitle(recording) : '';
       $('recordingMetadata').textContent = recording
-        ? dateLabel(recording.created_at) + ' · ' + durationLabel(recording.duration_sec) + ' · ' + recordingStatus(recording)
+        ? dateLabel(recording.created_at) + (hasCaptureBar ? ''
+          : ' · ' + durationLabel(recording.duration_sec) + (recording.source === 'upload' ? '' : ' · ' + recordingStatus(recording)))
         : '';
       $('meetingMenu').hidden = !recording?.loaded;
-      $('btnChatOpen').disabled = !recording?.loaded;
+      const importing = recording?.source === 'upload' && !recording.saved_at;
+      $('btnChatOpen').disabled = !recording?.loaded || importing;
+      $('tabSummary').disabled = $('tabChapters').disabled = importing;
+      if ($(toolTabs[state.toolsTab]).disabled) setToolsTab('summary', false);
+      $('btnRawTranscript').disabled = !selectedLines().length;
       $('btnExportMd').disabled = !recording?.audio_url || Boolean(recording?.exportInFlight || recording?.deleting);
-      $('btnDeleteRecording').disabled = !canDeleteRecording(recording);
-      const retry = $('btnRetrySave');
-      retry.hidden = !(recording && (!recording.loaded || !recording.saved_at) && recording !== state.capture);
-      retry.disabled = Boolean(recording?.saving || !recording?.loaded && !recording?.loadError);
-      retry.textContent = recording?.loadError && !recording.loaded ? '重新读取'
-        : recording?.saving ? '保存中…' : '重试保存';
-      $('recordingSaveError').textContent = recording?.saveError || '';
-      $('recordingSaveError').hidden = !recording?.saveError;
-      const other = state.capture && state.capture !== recording;
-      $('btnReturnToCapture').hidden = !other;
-      if (other) $('btnReturnToCapture').textContent = '返回录音 · ' + state.capture.title;
+      renderCaptureControls();
+      renderImportProgress();
     }
 
     function updateRecordingPresentation() {
@@ -667,6 +889,10 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
 
     function applyRecordingDetail(recording, detail, chatRevision) {
       recording.loaded = true;
+      recording.source = detail.source || recording.source;
+      if (detail.import_status && detail.import_status.revision >= (recording.import_status?.revision ?? 0)) {
+        updateImportJob(recording, detail.import_status);
+      }
       recording.speaker_identification_enabled = detail.speaker_identification_enabled === true;
       recording.loadError = '';
       if (detail.transcript_version >= recording.transcript_version) {
@@ -685,7 +911,6 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
         recording.summary = detail.summary;
         recording.summaryLastTs = Date.parse(detail.summary?.generated_at) || 0;
         recording.summaryData = detail.summary?.result || null;
-        recording.title = detail.title;
       }
       if (!recording.chaptersGeneratedAt || (detail.chapters && Date.parse(detail.chapters.generated_at) >= recording.chaptersGeneratedAt)) {
         recording.chaptersData = detail.chapters?.result || null;
@@ -693,22 +918,31 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
         recording.chaptersGeneratedAt = Date.parse(detail.chapters?.generated_at) || 0;
       }
       if (recording.chatRevision === chatRevision && !recording.chatInFlight && !recording.wakeChatInFlight && !recording.clearingChat) {
-        recording.chatMessages = detail.chat.map(({ role, content }) => ({ role: role === 'assistant' ? 'bot' : role, text: content }));
+        recording.chatMessages = detail.chat.map(({ role, content }, index) => {
+          const messageRole = role === 'assistant' ? 'bot' : role;
+          const previous = recording.chatMessages[index];
+          return previous?.role === messageRole && previous.text === content
+            ? previous : { role: messageRole, text: content };
+        });
       }
     }
 
     async function loadRecording(recording) {
       const chatRevision = recording.chatRevision;
+      const titleRevision = recording.titleRevision;
       const detail = await api(recordingPath(recording), { cache: 'no-store' });
+      if (recording.titleRevision === titleRevision) recording.title = detail.title;
       applyRecordingDetail(recording, detail, chatRevision);
       if (state.selected === recording) {
         updateSpeakerTab();
-        renderRecordingHeader();
         if (state.audioUrl !== recording.audio_url) loadAudioPlayer(recording);
+        renderRecordingHeader();
         renderSegmentErrors(recording);
         renderTranscript(true);
+        syncAudioUi();
         renderSummary();
         EchoPassChapters.renderChapters();
+        if (state.toolsTab === 'chapters' && toolsVisible()) setToolsTab('chapters');
         if (state.midTab === 'speakers') renderSpeakersStats();
         renderChatHistory();
       }
@@ -718,18 +952,23 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
 
     async function selectRecording(recording) {
       if (recording === state.selected) return;
+      observeChatScroll();
       if (state.selected) state.selected.chatDraft = $('chatInput').value;
       if (manualChatPhase === 'LISTENING') stopManualChatListen();
       resetAudioPlayer();
       state.selected = recording;
       state.followTranscript = true;
+      state.followPlayback = true;
       state.locatedLineIdx = -1;
+      state.rawTranscript = false;
+      setTranscriptSearch(false, false);
+      if (recording) loadTranscriptEdits(recording);
       $('transcriptList').textContent = '';
-      $('transcriptScroll').scrollTop = 0;
       $('chatInput').value = recording?.chatDraft || '';
       showChatVoiceStatus('');
       loadAudioPlayer(recording);
       switchTab('transcript');
+      scrollTranscript(0);
       renderSegmentErrors(recording);
       renderChatHistory();
       updateRecordingPresentation();
@@ -747,6 +986,7 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
         state.libraryRequest = api('/api/recordings', { cache: 'no-store' }).then(async ({ recordings }) => {
           recordings.forEach(rememberRecording);
           state.libraryReady = true;
+          scheduleImportPoll();
           let selectedId;
           try { selectedId = localStorage.getItem('echopass_selected_recording'); } catch (_) {}
           renderRecordingList();
@@ -759,19 +999,314 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       return state.libraryRequest;
     }
 
+    let importConfig;
+    let importConfigRequest;
+    let importDialog;
+    let importPoll;
+    let pollingImports = false;
+
+    function importStatusLabel(recording) {
+      if (recording.uploadRequest) return '上传中 ' + (recording.uploadPercent || 0) + '%';
+      const job = recording.import_status;
+      if (job.phase === 'transcribing') {
+        return '正在转写 ' + fmtMS(job.processed_sec) + ' / ' + fmtMS(recording.duration_sec);
+      }
+      return {
+        awaiting_file: '上传未完成', parsing: '正在解析音频', waiting: '等待转写',
+        publishing: '正在保存音频', ready: '已就绪', invalid: '无法导入',
+        failed: '处理失败', parse_failed: '解析失败',
+      }[job.phase] || '';
+    }
+
+    function renderImportProgress() {
+      const recording = state.selected;
+      const job = recording?.import_status;
+      const panel = $('importProgress');
+      panel.hidden = !job || (job.phase === 'ready' && !job.audio_only);
+      if (panel.hidden) return;
+      const label = importStatusLabel(recording);
+      const stage = $('importStage');
+      if (stage.textContent !== label) stage.textContent = label;
+      const progress = $('importMeter');
+      progress.hidden = !recording.uploadRequest && job.phase !== 'transcribing';
+      if (!progress.hidden) {
+        progress.value = recording.uploadRequest ? (recording.uploadPercent || 0) / 100
+          : job.processed_sec / Math.max(recording.duration_sec, 1);
+      }
+      const failure = job.error || recording.uploadError || recording.loadError || '';
+      const error = $('importProgressError');
+      if (error.textContent !== failure) error.textContent = failure;
+      error.hidden = !failure;
+      const range = $('importProcessedRange');
+      const awaitingFile = job.phase === 'awaiting_file' && !recording.uploadRequest;
+      range.hidden = !awaitingFile && !job.audio_only && job.phase !== 'failed';
+      range.textContent = awaitingFile ? '请选择原文件「' + job.filename + '」继续上传。' :
+        job.processed_sec ? (job.audio_only ? '其余部分仅保存音频。' : '') +
+        '已转写范围 00:00 – ' + fmtMS(job.processed_sec)
+        : job.audio_only ? '仅保存音频，未转写。' : '还没有完成转写的区间。';
+      $('btnChooseImportAgain').hidden = Boolean(recording.uploadRequest) || !['awaiting_file', 'invalid'].includes(job.phase);
+      const retry = $('btnRetryTranscriptImport');
+      retry.hidden = !['failed', 'parse_failed'].includes(job.phase);
+      retry.textContent = job.phase === 'parse_failed' ? '重试解析' : job.error?.startsWith('保存音频') ? '重试处理' : '重试转写';
+      $('btnImportAudioOnly').hidden = job.phase !== 'failed' || job.audio_only;
+      $('btnCancelImportTask').hidden = job.phase === 'ready';
+      retry.disabled = $('btnImportAudioOnly').disabled = Boolean(recording.importAction);
+    }
+
+    function applyImportMetadata(recording, metadata) {
+      const previous = recording.import_status;
+      if (metadata.import_status.revision < (previous?.revision ?? 0)) return;
+      updateImportJob(recording, metadata.import_status);
+      recording.status = metadata.status;
+      recording.saved_at = metadata.saved_at;
+      recording.duration_sec = metadata.duration_sec;
+      recording.chunk_count = metadata.chunk_count;
+      if (metadata.import_status.phase !== 'awaiting_file') recording.uploadError = '';
+      // Load incremental transcript and final analysis through the normal detail path.
+      const version = metadata.transcript_version;
+      if (!recording.importDetailRequest && recording === state.selected && (version > recording.transcript_version ||
+          metadata.saved_at && !recording.audio_url || previous?.summary_pending && !metadata.import_status.summary_pending)) {
+        recording.importDetailRequest = loadRecording(recording).catch(error => {
+          recording.loadError = '无法读取录音。' + error.message;
+          if (recording === state.selected) renderImportProgress();
+        }).finally(() => { recording.importDetailRequest = null; });
+      }
+    }
+
+    function updateImportJob(recording, job) {
+      if (job.phase === 'ready' && recording.import_status && recording.import_status.phase !== 'ready') {
+        recording.importReadyUntil = Date.now() + 5000;
+        setTimeout(renderRecordingList, 5000);
+      }
+      recording.import_status = job;
+    }
+
+    function scheduleImportPoll(delay = 1500) {
+      if (pollingImports || importPoll) return;
+      if ([...state.recordings.values()].some(recording => recording.uploadRequest ||
+          recording.import_status?.summary_pending || (recording.import_status && recording === state.selected && recording.saved_at && !recording.audio_url) ||
+          ['parsing', 'waiting', 'transcribing', 'publishing'].includes(recording.import_status?.phase))) {
+        importPoll = setTimeout(pollImports, delay);
+      }
+    }
+
+    async function pollImports() {
+      clearTimeout(importPoll);
+      importPoll = null;
+      if (pollingImports) return;
+      pollingImports = true;
+      try {
+        const { recordings } = await api('/api/recordings', { cache: 'no-store' });
+        for (const metadata of recordings) {
+          if (metadata.source !== 'upload') continue;
+          const recording = state.recordings.get(metadata.id);
+          if (recording && !recording.deleting) applyImportMetadata(recording, metadata);
+        }
+        updateRecordingPresentation();
+      } catch (_) {
+        // Keep the last durable phase visible and continue polling after reconnect.
+      } finally {
+        pollingImports = false;
+        scheduleImportPoll();
+      }
+    }
+
+    function formatFileSize(bytes) {
+      if (bytes < 1024) return bytes + ' B';
+      return new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 }).format(bytes / (bytes >= 1048576 ? 1048576 : 1024))
+        + (bytes >= 1048576 ? ' MiB' : ' KiB');
+    }
+
+    function showImportDialogError(message) {
+      const error = $('importDialogError');
+      error.textContent = message;
+      error.hidden = !message;
+    }
+
+    function importLimitsLabel(config) {
+      return config.formats.map(format => format.toUpperCase()).join('、') + ' · 单文件最多 ' +
+        formatFileSize(config.max_bytes) + ' · 最长 ' + config.max_duration_sec / 3600 + ' 小时';
+    }
+
+    async function loadImportConfig() {
+      if (!importConfigRequest) {
+        importConfigRequest = api('/api/recordings/import/config', { cache: 'no-store' })
+          .then(result => { importConfig = result; })
+          .finally(() => { importConfigRequest = null; });
+      }
+      await importConfigRequest;
+    }
+
+    function validateImportFile() {
+      const file = $('importFile').files[0];
+      const original = importDialog?.recording?.import_status;
+      if (!importConfig?.available) return '服务端需要安装 FFmpeg 才能上传录音。';
+      if (!file) return '';
+      if (!importConfig.formats.includes(file.name.split('.').pop().toLowerCase())) return '请选择 WAV、MP3、M4A 或 AAC 文件。';
+      if (!file.size) return '所选文件为空。';
+      if (file.size > importConfig.max_bytes) return '文件大小超过 ' + formatFileSize(importConfig.max_bytes) + '。';
+      if (original?.phase === 'awaiting_file' && (file.name !== original.filename || file.size !== original.file_size)) {
+        return '请选择原文件「' + original.filename + '」（' + formatFileSize(original.file_size) + '）。';
+      }
+      return '';
+    }
+
+    function renderImportDialog() {
+      if (!importDialog) return;
+      const file = $('importFile').files[0];
+      const info = $('importFileInfo');
+      info.hidden = !file;
+      if (file) info.textContent = file.name + ' · ' + formatFileSize(file.size);
+      const error = importConfig ? validateImportFile() : '';
+      showImportDialogError(error);
+      $('btnConfirmImport').disabled = !file || !importConfig || Boolean(error) || importDialog.busy;
+    }
+
+    function openImportDialog(recording = null) {
+      const dialog = $('importRecordingDialog');
+      $('importRecordingForm').reset();
+      importDialog = { recording, requestId: crypto.randomUUID(), busy: false };
+      const opening = importDialog;
+      $('importRecordingTitle').textContent = recording ? '重新选择文件' : '上传录音';
+      $('importTitleField').hidden = Boolean(recording);
+      const prefs = $('importPreferences');
+      prefs.textContent = recording ? '继续使用本次导入提交时的转写设置。' :
+        '沿用当前设置。说话人识别' + (speakerIdentificationEnabled ? '开启' : '关闭') +
+        '，LLM纠错' + ($('llmCorrectionSwitch').checked ? '开启' : '关闭') + '。';
+      $('importLimits').textContent = importConfig ? importLimitsLabel(importConfig) : '正在读取上传限制…';
+      dialog.showModal();
+      renderImportDialog();
+      if (!importConfig || importConfig.available) $('importFile').click();
+      loadImportConfig().then(() => {
+        if (importDialog !== opening) return;
+        $('importLimits').textContent = importLimitsLabel(importConfig);
+        renderImportDialog();
+      }).catch(error => {
+        if (importDialog !== opening) return;
+        $('importLimits').textContent = '';
+        $('btnConfirmImport').disabled = true;
+        showImportDialogError('无法读取上传限制。' + error.message);
+      });
+    }
+
+    function sendImportFile(recording, file) {
+      const upload = new XMLHttpRequest();
+      recording.uploadRequest = upload;
+      recording.uploadPercent = 0;
+      recording.uploadError = '';
+      updateRecordingPresentation();
+      upload.open('PUT', recordingPath(recording, '/import/file'));
+      upload.responseType = 'json';
+      upload.setRequestHeader('Content-Type', 'application/octet-stream');
+      upload.upload.onprogress = ({ loaded }) => {
+        const percent = Math.min(100, Math.floor(100 * loaded / file.size));
+        if (percent === recording.uploadPercent) return;
+        recording.uploadPercent = percent;
+        updateRecordingPresentation();
+      };
+      const finish = (data, error) => {
+        if (recording.uploadRequest !== upload) return;
+        recording.uploadRequest = null;
+        if (!state.recordings.has(recording.id)) return;
+        recording.uploadError = error || '';
+        if (data) applyImportMetadata(recording, data);
+        updateRecordingPresentation();
+        pollImports();
+      };
+      upload.onload = () => upload.status >= 200 && upload.status < 300
+        ? finish(upload.response) : finish(null, upload.response?.detail || '上传未完成，请重试。');
+      upload.onerror = upload.onabort = () => finish(null, '上传未完成，请重新选择原文件。');
+      upload.send(file);
+      scheduleImportPoll();
+    }
+
+    async function submitImport(event) {
+      event.preventDefault();
+      const opening = importDialog;
+      const file = $('importFile').files[0];
+      if (!file || !opening || opening.busy || validateImportFile()) return;
+      opening.busy = true;
+      $('btnCancelImport').disabled = $('btnConfirmImport').disabled = true;
+      $('importFile').disabled = $('importNameInput').disabled = true;
+      try {
+        let recording = opening.recording;
+        const fileInfo = { filename: file.name, file_size: file.size };
+        if (!recording) {
+          if (!state.libraryReady) await initRecordingLibrary();
+          if (!state.libraryReady) throw new Error('无法读取录音库');
+          const metadata = await api('/api/recordings/import', jsonRequest('POST', {
+            ...fileInfo, request_id: opening.requestId, title: $('importNameInput').value.trim() || null,
+            participants: speakerIdentificationEnabled ? [...participantsSelected] : [],
+            speaker_identification_enabled: speakerIdentificationEnabled, speaker_threshold: getThreshold(),
+            llm_correction: $('llmCorrectionSwitch').checked, hotword: getHotword(),
+          }));
+          recording = rememberRecording(metadata);
+        } else if (recording.import_status.phase === 'invalid') {
+          const metadata = await api(recordingPath(recording, '/import/file'), jsonRequest('POST', fileInfo));
+          applyImportMetadata(recording, metadata);
+        }
+        $('importRecordingDialog').close();
+        if (recording.import_status.phase === 'awaiting_file') sendImportFile(recording, file);
+        else { updateRecordingPresentation(); scheduleImportPoll(); }
+      } catch (error) {
+        showImportDialogError('无法开始导入。' + error.message);
+      } finally {
+        opening.busy = false;
+        $('btnCancelImport').disabled = $('btnConfirmImport').disabled = false;
+        $('importFile').disabled = $('importNameInput').disabled = false;
+      }
+    }
+
+    async function requestImportAction(action) {
+      const recording = state.selected;
+      if (!recording?.import_status || recording.importAction) return;
+      recording.importAction = true;
+      renderImportProgress();
+      try {
+        const data = await api(recordingPath(recording, '/import/' + action), { method: 'POST' });
+        applyImportMetadata(recording, data);
+        scheduleImportPoll();
+      } catch (error) {
+        toast(error.message);
+      } finally {
+        recording.importAction = false;
+        updateRecordingPresentation();
+      }
+    }
+
+    function initRecordingImports() {
+      const dialog = $('importRecordingDialog');
+      $('btnImportRecording').onclick = () => openImportDialog();
+      $('btnChooseImportAgain').onclick = () => openImportDialog(state.selected);
+      $('btnCancelImport').onclick = () => dialog.close();
+      dialog.addEventListener('close', () => { if (!dialog.open) importDialog = null; });
+      dialog.addEventListener('cancel', event => { if (importDialog?.busy) event.preventDefault(); });
+      $('importRecordingForm').onsubmit = submitImport;
+      $('importFile').onchange = () => {
+        const file = $('importFile').files[0];
+        if (file && !importDialog?.recording) $('importNameInput').value = file.name.replace(/\.[^.]*$/, '').slice(0, 200);
+        renderImportDialog();
+      };
+      $('btnRetryTranscriptImport').onclick = () => requestImportAction('retry');
+      $('btnImportAudioOnly').onclick = () => requestImportAction('audio-only');
+      loadImportConfig().catch(() => {});
+    }
+
     function rememberSelection(recording) {
       try { localStorage.setItem('echopass_selected_recording', recording.id); } catch (_) {}
       return selectRecording(recording);
     }
 
     function canDeleteRecording(recording) {
-      return Boolean(recording?.loaded && recording !== state.capture && !recording.saving && !recording.deleting);
+      return Boolean(recording && recording !== state.capture && !recording.saving && !recording.deleting);
     }
 
     function removeDeletedRecording(recording) {
-      const row = $('recordingList').querySelector('[data-recording-id="' + recording.id + '"]');
-      const adjacent = row?.nextElementSibling || row?.previousElementSibling;
-      const next = state.recordings.get(adjacent?.dataset.recordingId);
+      const row = $('recordingList').querySelector('[data-recording-row="' + recording.id + '"]');
+      const visible = [...$('recordingList').querySelectorAll('[data-recording-row]')];
+      const position = visible.indexOf(row);
+      const adjacent = position < 0 ? visible[0] : visible[position + 1] || visible[position - 1];
+      const next = state.recordings.get(adjacent?.dataset.recordingRow) || [...state.recordings.values()].find(item => item !== recording);
       state.recordings.delete(recording.id);
       clearTimeout(recording.summaryDebounce);
       if (state.selected !== recording) {
@@ -786,28 +1321,19 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
 
     function initRecordingDeletion() {
       const dialog = $('deleteRecordingDialog');
-      const menu = $('meetingMenu');
-      const opener = menu.querySelector('summary');
       const cancel = $('btnCancelDeleteRecording');
       const confirm = $('btnConfirmDeleteRecording');
       const errorMessage = $('deleteRecordingError');
       let target = null;
+      let opener;
 
-      $('btnDeleteRecording').onclick = () => {
-        if (!canDeleteRecording(state.selected)) return;
-        target = state.selected;
-        $('deleteRecordingName').textContent = target.title;
-        errorMessage.hidden = true;
-        menu.open = false;
-        dialog.showModal();
-      };
       cancel.onclick = () => dialog.close();
       dialog.addEventListener('cancel', (event) => {
         if (target?.deleting) event.preventDefault();
       });
       dialog.addEventListener('close', () => {
         const selected = $('recordingList').querySelector('[aria-current="true"]');
-        const focus = state.recordings.has(target?.id) ? opener : selected || $('btnRecStart');
+        const focus = opener.getClientRects().length ? opener : selected || $('btnRecStart');
         focus.focus({ preventScroll: true });
         target = null;
       });
@@ -823,7 +1349,7 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
         let release;
         let stoppedPlayback = false;
         try {
-          if (!recording.saved_at) {
+          if (!recording.saved_at && recording.source !== 'upload') {
             if (state.capture) throw new Error('请先结束正在进行的录音');
             release = await getRecordingLock();
           }
@@ -833,9 +1359,13 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
           }
           await api(recordingPath(recording), { method: 'DELETE' });
           removeDeletedRecording(recording);
+          EchoPassTranscript.edits.remove(recording.id).catch(() => {});
+          recording.uploadRequest?.abort();
           dialog.close();
           toast('录音已删除');
-          libraryAudio.discard(recording.id).catch(() => toast('录音已删除，浏览器中的音频缓存未能清除'));
+          if (recording.source !== 'upload') {
+            libraryAudio.discard(recording.id).catch(() => toast('录音已删除，浏览器中的音频缓存未能清除'));
+          }
         } catch (error) {
           if (stoppedPlayback && state.selected === recording) loadAudioPlayer(recording);
           errorMessage.textContent = '删除失败。' + error.message;
@@ -849,6 +1379,120 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
           if (dialog.open) confirm.focus({ preventScroll: true });
         }
       };
+
+      return (recording, trigger) => {
+        if (!canDeleteRecording(recording)) return;
+        target = recording;
+        opener = trigger;
+        $('deleteRecordingName').textContent = displayTitle(recording);
+        errorMessage.hidden = true;
+        dialog.showModal();
+      };
+    }
+
+    function initRecordingRename() {
+      const dialog = $('renameRecordingDialog');
+      const input = $('recordingNameInput');
+      const cancel = $('btnCancelRenameRecording');
+      const confirm = $('btnConfirmRenameRecording');
+      const errorMessage = $('renameRecordingError');
+      let target;
+      let opener;
+
+      cancel.onclick = () => dialog.close();
+      dialog.addEventListener('cancel', (event) => {
+        if (confirm.disabled) event.preventDefault();
+      });
+      dialog.addEventListener('close', () => opener.focus({ preventScroll: true }));
+      $('renameRecordingForm').onsubmit = async (event) => {
+        event.preventDefault();
+        if (confirm.disabled) return;
+        const title = input.value.trim();
+        if (!title) {
+          errorMessage.textContent = '请输入录音名称';
+          errorMessage.hidden = false;
+          input.focus();
+          return;
+        }
+        if (title === target.title) { dialog.close(); return; }
+        errorMessage.hidden = true;
+        input.disabled = cancel.disabled = confirm.disabled = true;
+        confirm.textContent = '正在保存…';
+        try {
+          const result = await api(recordingPath(target), jsonRequest('PATCH', { title }));
+          target.title = result.title;
+          target.titleRevision = (target.titleRevision || 0) + 1;
+          updateRecordingPresentation();
+          dialog.close();
+          toast('录音已重命名');
+        } catch (error) {
+          errorMessage.textContent = '重命名失败。' + error.message;
+          errorMessage.hidden = false;
+        } finally {
+          input.disabled = cancel.disabled = confirm.disabled = false;
+          confirm.textContent = '保存';
+          if (dialog.open) input.focus();
+        }
+      };
+
+      return (recording, trigger) => {
+        target = recording;
+        opener = trigger;
+        input.value = recording.title;
+        errorMessage.hidden = true;
+        dialog.showModal();
+        input.select();
+      };
+    }
+
+    function initRecordingActions() {
+      const list = $('recordingList');
+      const menu = $('recordingActionsMenu');
+      const openRename = initRecordingRename();
+      const openDelete = initRecordingDeletion();
+      $('btnCancelImportTask').onclick = (event) => openDelete(state.selected, event.currentTarget);
+      const rename = $('btnRenameRecording');
+      const remove = $('btnDeleteRecording');
+      let trigger;
+      const targetRecording = () => state.recordings.get(trigger?.closest('[data-recording-row]')?.dataset.recordingRow);
+
+      list.addEventListener('click', (event) => {
+        const button = event.target.closest('.recording-more');
+        if (!button) return;
+        if (menu.matches(':popover-open') && trigger !== button) menu.hidePopover();
+        trigger = button;
+        remove.disabled = !canDeleteRecording(targetRecording());
+      });
+      menu.addEventListener('beforetoggle', (event) => {
+        const opening = event.newState === 'open';
+        trigger?.setAttribute('aria-expanded', String(opening));
+        if (opening) menu.style.visibility = 'hidden';
+      });
+      menu.addEventListener('toggle', () => {
+        if (!trigger || !menu.matches(':popover-open')) return;
+        const { top, right, bottom } = trigger.getBoundingClientRect();
+        menu.style.left = Math.max(8, Math.min(right, window.innerWidth - 8) - menu.offsetWidth) + 'px';
+        menu.style.top = (bottom + menu.offsetHeight + 6 <= window.innerHeight
+          ? bottom + 6 : Math.max(8, top - menu.offsetHeight - 6)) + 'px';
+        menu.style.visibility = '';
+        rename.focus({ preventScroll: true });
+      });
+      const closeMenu = () => {
+        if (!menu.matches(':popover-open')) return;
+        menu.hidePopover();
+      };
+      list.addEventListener('scroll', closeMenu, { passive: true });
+      window.addEventListener('resize', closeMenu);
+
+      for (const [button, open] of [[rename, openRename], [remove, openDelete]]) {
+        button.onclick = () => {
+          const recording = targetRecording();
+          if (!recording) return;
+          closeMenu();
+          trigger.focus({ preventScroll: true });
+          open(recording, trigger);
+        };
+      }
     }
 
     function renderSegmentErrors(recording) {
@@ -881,25 +1525,51 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       if (recording === state.capture && !state.liveStopping) scheduleSummaryRefresh(recording);
     }
 
-    $('btnToggleRaw').onclick = () => {
-      state.showRaw = !state.showRaw;
-      $('btnToggleRaw').setAttribute('aria-pressed', String(state.showRaw));
-      $('btnToggleRaw').textContent = state.showRaw ? '原始识别文本 ✓' : '显示原始识别文本';
-      renderTranscript(true);
-    };
     function matchedSpeaker(line, recording = state.selected) {
       if (!recording?.speaker_identification_enabled) return '';
       const name = typeof line?.speaker === 'string' ? line.speaker.trim() : '';
       return name === '未知' || name === '未知说话人' ? '' : name;
     }
 
+    const transcriptModel = window.EchoPassTranscript;
+    const transcriptView = { model: null, audio: false, rows: new Map(), recording: null };
+    const termKey = 'echopass_transcript_terms';
+    let termSource = '';
+    let applyTerms = transcriptModel.parseTerms('');
+    try {
+      const saved = localStorage.getItem(termKey) || '';
+      applyTerms = transcriptModel.parseTerms(saved);
+      termSource = saved;
+    } catch (_) {}
+
+    function getTranscriptModel() {
+      const recording = state.selected;
+      if (!recording) return null;
+      const raw = state.rawTranscript;
+      const revisions = recording.localEdits;
+      const cached = recording.displayTranscript;
+      if (cached && cached.version === recording.transcript_version && cached.lines === recording.transcriptLines &&
+          cached.raw === raw && cached.terms === applyTerms && cached.revisions === revisions) return cached.model;
+      const model = transcriptModel.build(recording.transcriptLines, {
+        getSpeaker: line => matchedSpeaker(line, recording), applyTerms, rawView: raw, revisions: revisions || [],
+      });
+      recording.displayTranscript = { version: recording.transcript_version, lines: recording.transcriptLines, raw, terms: applyTerms, revisions, model };
+      return model;
+    }
+
+    function loadTranscriptEdits(recording) {
+      if (recording.localEdits || recording.localEditsRequest) return recording.localEditsRequest;
+      recording.localEditsRequest = transcriptModel.edits.read(recording.id).then(edits => {
+        recording.localEdits = edits;
+        if (recording === state.selected) renderTranscript();
+      }).catch(() => {}).finally(() => { recording.localEditsRequest = null; });
+      return recording.localEditsRequest;
+    }
+
     $('btnCopyTranscript').onclick = async () => {
-      const txt = selectedLines().map((line) => {
-        const name = matchedSpeaker(line);
-        const time = transcriptStartMs(line);
-        const prefix = time === null ? '' : '[' + fmtMS(time / 1000) + '] ';
-        const body = state.showRaw ? line.text_raw || line.raw || line.text : line.text;
-        return prefix + (name ? '[' + name + '] ' : '') + body;
+      const txt = (getTranscriptModel()?.groups || []).map(group => {
+        const prefix = group.start === null ? '' : '[' + fmtMS(group.start / 1000) + '] ';
+        return prefix + (group.speaker ? '[' + group.speaker + '] ' : '') + group.text;
       }).join('\n');
       try {
         await navigator.clipboard.writeText(txt);
@@ -911,74 +1581,500 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
 
     function updateLatestButton() {
       $('btnLatest').hidden = !state.capture || state.capture !== state.selected || !state.liveRunning || state.followTranscript;
+      updateTranscriptFollowActions();
     }
 
     function followLatest() {
       state.followTranscript = true;
       updateLatestButton();
-      const pane = $('transcriptScroll');
-      pane.scrollTop = pane.scrollHeight;
+      scrollTranscript($('transcriptScroll').scrollHeight);
     }
 
     function transcriptStartMs(line) {
       return Number.isFinite(line.start_ms) && line.start_ms >= 0 ? line.start_ms : null;
     }
 
-    function renderTranscript(redraw = false) {
+    function newTranscriptRow() {
+      const row = document.createElement('article');
+      row.className = 'utterance';
+      row.innerHTML = '<button type="button" class="utterance-time"></button><span class="utterance-speaker" role="img"></span>' +
+        '<div class="utterance-body"><p class="utterance-text"></p><div class="utterance-footer">' +
+        '<span class="utterance-tag" hidden></span><button type="button" class="control utterance-search-play" hidden>从此处回听</button>' +
+        '<button type="button" class="control icon-btn more-button utterance-more" popovertarget="paragraphActions" ' +
+        'aria-label="段落操作" aria-expanded="false"><span aria-hidden="true">···</span></button></div></div>';
+      return row;
+    }
+
+    function updateTranscriptRow(row, group, partial) {
+      const time = row.querySelector('.utterance-time');
+      time.textContent = group.start == null ? '' : fmtMS(group.start / 1000);
+      time.disabled = partial || group.start == null || !state.audioUrl;
+      time.style.visibility = group.start == null ? 'hidden' : '';
+      time.setAttribute('aria-label', (time.disabled ? '时间 ' : '跳转回听 ') + time.textContent);
+      const speaker = row.querySelector('.utterance-speaker');
+      speaker.classList.toggle('unknown', !group.speaker);
+      speaker.textContent = group.speaker ? speakerInitial(group.speaker) : '·';
+      speaker.setAttribute('aria-label', group.speaker || '未知发言人');
+      speaker.title = group.speaker || '未知发言人';
+      const tag = row.querySelector('.utterance-tag');
+      tag.textContent = partial ? '识别中' : state.rawTranscript ? '' : group.conflicts.length ? '校订待核对'
+        : group.edit ? '已校订' : group.members.some(part => part.source !== part.raw) ? '已纠错' : '';
+      tag.hidden = !tag.textContent;
+      row.querySelector('.utterance-more').hidden = partial || state.rawTranscript;
+      row.dataset.lineIdx = partial ? '' : group.first;
+      row.dataset.groupIdx = partial ? '' : group.index;
+      const body = row.querySelector('.utterance-text');
+      if (body.textContent !== group.text) body.textContent = group.text;
+      row.classList.toggle('partial', partial);
+    }
+
+    function renderTranscript() {
+      observeTranscriptScroll();
       const list = $('transcriptList');
       const recording = state.selected;
-      const lines = selectedLines();
       const active = recording && recording === state.capture;
       const partial = recording?.partial;
-      $('transcriptEmpty').hidden = Boolean(lines.length || partial || active);
-      $('transcriptEmptyText').textContent = recording?.loadError || (recording?.loaded ? '这条录音暂无转录'
-        : recording ? '正在读取录音…' : '点击左侧「新建录音」开始');
-      const status = $('transcriptStatus');
-      status.hidden = Boolean(lines.length || partial || !active);
-      status.textContent = state.liveStopping ? '正在保存…' : state.livePaused ? '已暂停' : '正在聆听…';
-      $('btnCopyTranscript').disabled = !lines.length;
+      const imported = recording?.source === 'upload';
+      const model = getTranscriptModel();
+      const groups = model?.groups || [];
+      $('transcriptEmpty').hidden = Boolean(groups.length || partial || active || (imported && !recording.saved_at));
+      $('transcriptEmptyText').textContent = recording?.loadError ||
+        (recording?.loaded ? imported ? '未识别到语音' : '这条录音暂无转录'
+          : recording ? '正在读取录音…' : '点击「新建录音」或「上传录音」开始');
+      $('transcriptStatus').hidden = Boolean(groups.length || partial || !active);
+      $('btnCopyTranscript').disabled = !groups.length;
+      $('btnRawTranscript').disabled = !selectedLines().length;
+      $('btnRawTranscript').textContent = state.rawTranscript ? '返回校订文本' : '查看识别原文';
+      $('btnRawTranscript').setAttribute('aria-pressed', String(state.rawTranscript));
+      $('rawTranscriptStatus').hidden = !state.rawTranscript;
+      const localText = groups.some(group => group.hasLocalText) || Boolean(recording?.localEdits?.length);
+      $('transcriptSourceNote').hidden = $('toolsSourceNote').hidden = !localText;
 
-      // 只更新最后一个发言或临时段落，保持长会议中的选择、焦点和滚动位置。
-      while (list.children.length > lines.length + (partial ? 1 : 0)) list.lastElementChild.remove();
-      const start = redraw ? 0 : Math.min(Math.max(0, lines.length - 1), list.children.length);
-      for (let index = start; index < lines.length + (partial ? 1 : 0); index++) {
-        let row = list.children[index];
-        if (!row) {
-          row = document.createElement('article');
-          row.className = 'utterance';
-          row.innerHTML = '<div class="utterance-meta"><span class="utterance-speaker"></span>' +
-            '<span class="utterance-tag"></span><button type="button" class="utterance-time"></button></div>' +
-            '<p class="utterance-text"></p>';
-          list.append(row);
-        }
-        const line = lines[index];
-        const startMs = line ? transcriptStartMs(line) : recording.partialStartMs;
-        const time = row.querySelector('.utterance-time');
-        row.classList.toggle('playback-active', index === state.activeLineIdx && Boolean(state.audioUrl));
-        row.classList.toggle('located', index === state.locatedLineIdx);
-        row.dataset.lineIdx = index;
-        const name = matchedSpeaker(line, recording);
-        const speaker = row.querySelector('.utterance-speaker');
-        speaker.hidden = !name;
-        speaker.textContent = name;
-        row.classList.toggle('anonymous', !name);
-        const tag = row.querySelector('.utterance-tag');
-        tag.textContent = !line ? '识别中' : name && line.llm_corrected && !state.showRaw ? '已纠错' : '';
-        tag.hidden = !tag.textContent;
-        time.hidden = !Number.isFinite(startMs);
-        time.disabled = !line || !state.audioUrl;
-        time.textContent = time.hidden ? '' : fmtMS(startMs / 1000);
-        time.setAttribute('aria-label', (time.disabled ? '时间 ' : '跳转回听 ') + time.textContent);
-        row.querySelector('.utterance-meta').hidden = time.hidden && !name && tag.hidden;
-        row.querySelector('.utterance-text').textContent = line
-          ? (state.showRaw ? line.text_raw || line.raw || line.text : line.text || line.text_raw || line.raw)
-          : partial;
+      const pane = $('transcriptScroll');
+      if (transcriptView.recording !== recording) {
+        list.replaceChildren();
+        $('unmatchedEdits').hidden = true;
+        $('unmatchedEdits').open = false;
+        $('unmatchedEditTexts').replaceChildren();
+        transcriptView.rows.clear();
+        transcriptView.recording = recording;
+        transcriptView.model = null;
       }
-      if (active && state.followTranscript && state.midTab === 'transcript') {
-        followLatest();
+      if (transcriptView.model !== model || transcriptView.audio !== Boolean(state.audioUrl)) {
+        const top = pane.getBoundingClientRect().top;
+        const anchor = pane.scrollTop > 0 && [...list.children].find(row => row.getBoundingClientRect().bottom > top);
+        const offset = anchor && anchor.getBoundingClientRect().top;
+        const unmatched = state.rawTranscript ? [] : (recording?.localEdits || []).filter(edit =>
+          !edit.reviewed && !edit.members.some(id => model?.idToGroup.has(id)),
+        );
+        $('unmatchedEdits').hidden = !unmatched.length;
+        $('unmatchedEditTexts').replaceChildren(...unmatched.map(edit => {
+          const text = document.createElement('p');
+          text.textContent = edit.text;
+          return text;
+        }));
+        const retained = new Map();
+        groups.forEach((group, index) => {
+          const row = transcriptView.rows.get(group.key) || newTranscriptRow();
+          updateTranscriptRow(row, group, false);
+          if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
+          retained.set(group.key, row);
+        });
+        for (const [key, row] of transcriptView.rows) if (!retained.has(key)) row.remove();
+        transcriptView.rows = retained;
+        transcriptView.model = model;
+        transcriptView.audio = Boolean(state.audioUrl);
+        if (anchor && list.contains(anchor)) scrollTranscript(pane.scrollTop + anchor.getBoundingClientRect().top - offset);
+        updateActiveParagraph(true);
+      }
+
+      const partialRow = list.querySelector('.utterance.partial');
+      if (partial) {
+        const row = partialRow || newTranscriptRow();
+        updateTranscriptRow(row, { text: partial, start: recording.partialStartMs }, true);
+        if (!partialRow) list.append(row);
       } else {
+        partialRow?.remove();
+      }
+      refreshTranscriptSearch();
+      updatePlaybackFollowButton();
+      if (active && state.followTranscript && state.midTab === 'transcript') followLatest();
+      else updateLatestButton();
+    }
+
+    function scrollTranscript(top) {
+      const pane = $('transcriptScroll');
+      pane.scrollTop = top;
+      // The scroll event is delivered later, including for script-driven scrolling.
+      state.transcriptScrollTop = pane.scrollTop;
+    }
+
+    function observeTranscriptScroll() {
+      if (state.midTab !== 'transcript') return;
+      const pane = $('transcriptScroll');
+      const top = pane.scrollTop;
+      const previous = state.transcriptScrollTop;
+      if (top === previous) return;
+      state.transcriptScrollTop = top;
+      const limit = Math.max(0, pane.scrollHeight - pane.clientHeight);
+      // Resizing the pane can clamp its scroll position without a user scroll.
+      if (state.audioUrl && !(previous > limit && Math.abs(top - limit) <= 1)) pausePlaybackFollowing();
+      if (state.capture && state.capture === state.selected) {
+        state.followTranscript = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 40;
         updateLatestButton();
       }
+    }
+
+    function positionInTranscript(target, onlyIfOutside = false) {
+      if (!target || state.midTab !== 'transcript') return;
+      const pane = $('transcriptScroll');
+      const offset = target.getBoundingClientRect().top - pane.getBoundingClientRect().top;
+      if (onlyIfOutside && offset >= 0 && offset <= pane.clientHeight - 24) return;
+      scrollTranscript(pane.scrollTop + offset - pane.clientHeight / 3);
+    }
+
+    function updatePlaybackFollowButton() {
+      $('btnBackToPlayback').hidden = !state.audioUrl || state.followPlayback;
+      updateTranscriptFollowActions();
+    }
+
+    function updateTranscriptFollowActions() {
+      $('btnLatest').parentElement.hidden = $('btnLatest').hidden && $('btnBackToPlayback').hidden;
+    }
+
+    function pausePlaybackFollowing() {
+      state.followPlayback = false;
+      updatePlaybackFollowButton();
+    }
+
+    function resumePlaybackFollowing() {
+      state.followPlayback = true;
+      updatePlaybackFollowButton();
+      state.transcriptScrollTop = $('transcriptScroll').scrollTop;
+    }
+
+    function followPlaybackPosition(onlyIfOutside = false) {
+      if (!state.audioUrl || !state.followPlayback || state.audioSeeking || state.midTab !== 'transcript') return;
+      positionInTranscript($('transcriptList').children[state.activeLineIdx], onlyIfOutside);
+    }
+
+    const transcriptSearch = {
+      query: '', hits: [], current: -1, rows: new Map(),
+    };
+
+    function updateSearchCursor(index) {
+      transcriptSearch.hits[transcriptSearch.current]?.mark.classList.remove('current-match');
+      transcriptSearch.current = index;
+      transcriptSearch.hits[index]?.mark.classList.add('current-match');
+      const count = transcriptSearch.hits.length;
+      const status = $('transcriptSearchStatus');
+      const label = count ? '第 ' + (index + 1) + ' / ' + count + ' 处'
+        : transcriptSearch.query ? '没有找到「' + transcriptSearch.query + '」' : '';
+      if (status.textContent !== label) status.textContent = label;
+      $('btnPreviousTranscriptMatch').disabled = $('btnNextTranscriptMatch').disabled = !count;
+    }
+
+    function renderSearchMarks(textNode, text, query, hits) {
+      const fragment = document.createDocumentFragment();
+      let cursor = 0;
+      for (const hit of hits) {
+        fragment.append(text.slice(cursor, hit.offset));
+        const mark = document.createElement('mark');
+        mark.textContent = query;
+        fragment.append(mark);
+        hit.mark = mark;
+        cursor = hit.offset + query.length;
+      }
+      fragment.append(text.slice(cursor));
+      textNode.replaceChildren(fragment);
+    }
+
+    function refreshTranscriptSearch() {
+      const query = $('transcriptSearch').value;
+      const previous = transcriptSearch.query === query ? transcriptSearch.hits[transcriptSearch.current] : null;
+      previous?.mark.classList.remove('current-match');
+      const hits = [];
+      const rows = new Map();
+      const groups = getTranscriptModel()?.groups || [];
+      if (query) {
+        for (const [index, row] of [...$('transcriptList').children].entries()) {
+          const textNode = row.querySelector('.utterance-text');
+          const text = textNode.textContent;
+          const cached = transcriptSearch.rows.get(row);
+          let rowHits = [];
+          if (query === cached?.query && text === cached.text && textNode.contains(cached.hits[0].mark)) {
+            rowHits = cached.hits;
+          } else {
+            let offset = text.indexOf(query);
+            while (offset >= 0) {
+              rowHits.push({ row, offset });
+              offset = text.indexOf(query, offset + query.length);
+            }
+            if (rowHits.length) renderSearchMarks(textNode, text, query, rowHits);
+          }
+          if (!rowHits.length) continue;
+          rows.set(row, { query, text, hits: rowHits });
+          hits.push(...rowHits);
+          row.querySelector('.utterance-search-play').hidden = !state.audioUrl
+            || !groups[index] || groups[index].start === null;
+        }
+      }
+      for (const row of transcriptSearch.rows.keys()) {
+        if (rows.has(row) || !row.isConnected) continue;
+        const textNode = row.querySelector('.utterance-text');
+        textNode.textContent = textNode.textContent;
+        row.querySelector('.utterance-search-play').hidden = true;
+      }
+      transcriptSearch.query = query;
+      transcriptSearch.hits = hits;
+      transcriptSearch.rows = rows;
+      transcriptSearch.current = -1;
+      const retained = previous ? hits.findIndex(hit => hit.row === previous.row && hit.offset === previous.offset) : -1;
+      updateSearchCursor(hits.length ? Math.max(0, retained) : -1);
+      $('transcriptSearchNavigation').hidden = !query;
+      $('btnClearTranscriptSearch').hidden = !query;
+    }
+
+    function locateTranscriptMatch() {
+      const hit = transcriptSearch.hits[transcriptSearch.current];
+      if (!hit) return;
+      if (state.audioUrl) pausePlaybackFollowing();
+      state.followTranscript = false;
+      updateLatestButton();
+      positionInTranscript(hit.mark);
+    }
+
+    function stepTranscriptSearch(direction) {
+      const { current, hits } = transcriptSearch;
+      if (!hits.length) return;
+      updateSearchCursor((current + direction + hits.length) % hits.length);
+      locateTranscriptMatch();
+    }
+
+    function setTranscriptSearch(expanded, focus = true) {
+      state.searchExpanded = expanded;
+      $('btnTranscriptSearch').setAttribute('aria-expanded', String(expanded));
+      $('transcriptTools').hidden = !expanded;
+      if (!expanded) {
+        $('transcriptSearch').value = '';
+        refreshTranscriptSearch();
+      }
+      if (focus) $(expanded ? 'transcriptSearch' : 'btnTranscriptSearch').focus({ preventScroll: true });
+      state.transcriptScrollTop = $('transcriptScroll').scrollTop;
+    }
+
+    function toggleRawTranscript(visible) {
+      state.rawTranscript = visible;
+      $('btnRawTranscript').textContent = visible ? '返回校订文本' : '查看识别原文';
+      $('btnRawTranscript').setAttribute('aria-pressed', String(visible));
+      renderTranscript();
+      if (state.searchExpanded) locateTranscriptMatch();
+    }
+
+    function initLocalTranscript() {
+      const termsInput = $('termsRules');
+      const preview = $('termsPreview');
+      const termsError = $('termsError');
+      const previewResult = $('termsPreviewResult');
+      termsInput.value = termSource;
+      const updatePreview = () => {
+        try {
+          const apply = transcriptModel.parseTerms(termsInput.value);
+          previewResult.textContent = '替换后　' + apply(preview.value);
+          termsError.hidden = true;
+          return apply;
+        } catch (error) {
+          termsError.textContent = error.message;
+          termsError.hidden = false;
+          previewResult.textContent = '';
+        }
+      };
+      termsInput.addEventListener('input', updatePreview);
+      preview.addEventListener('input', updatePreview);
+      $('termsForm').onsubmit = event => {
+        event.preventDefault();
+        const apply = updatePreview();
+        if (!apply) return;
+        try {
+          localStorage.setItem(termKey, termsInput.value);
+        } catch (_) {
+          termsError.textContent = '无法保存术语表。';
+          termsError.hidden = false;
+          return;
+        }
+        termSource = termsInput.value;
+        applyTerms = apply;
+        renderTranscript();
+        toast('术语表已保存');
+      };
+      updatePreview();
+
+      const list = $('transcriptList');
+      const menu = $('paragraphActions');
+      const dialog = $('transcriptEditDialog');
+      const input = $('transcriptEditText');
+      const save = $('btnSaveTranscriptEdit');
+      let menuTrigger;
+      let editing;
+      const showError = message => {
+        const error = $('transcriptEditError');
+        error.textContent = message;
+        error.hidden = !message;
+      };
+
+      async function openEditor(row, opener) {
+        const recording = state.selected;
+        if (!recording || state.rawTranscript || !row || row.classList.contains('partial')) return;
+        await loadTranscriptEdits(recording);
+        if (recording !== state.selected || state.rawTranscript || !row.isConnected || dialog.open) return;
+        const group = getTranscriptModel()?.groups[Number(row.dataset.groupIdx)];
+        if (!group) return;
+        state.followTranscript = false;
+        if (state.audioUrl) pausePlaybackFollowing();
+        updateLatestButton();
+        editing = { recording, group, row, opener };
+        const conflict = $('transcriptEditConflict');
+        conflict.hidden = !group.conflicts.length;
+        conflict.textContent = '这段转录已有更新。请核对保留的校订草稿和当前段落。';
+        const current = $('transcriptEditCurrent');
+        current.hidden = !group.conflicts.length;
+        current.open = Boolean(group.conflicts.length);
+        current.lastElementChild.textContent = group.text;
+        input.value = group.conflicts[0]?.text ?? group.text;
+        showError('');
+        dialog.showModal();
+        input.focus();
+      }
+
+      list.addEventListener('dblclick', event => {
+        const row = event.target.closest('.utterance-text')?.closest('.utterance');
+        if (row) openEditor(row, row.querySelector('.utterance-more'));
+      });
+      list.addEventListener('click', event => {
+        const button = event.target.closest('.utterance-more');
+        if (!button) return;
+        if (menu.matches(':popover-open') && menuTrigger !== button) menu.hidePopover();
+        menuTrigger = button;
+      });
+      menu.addEventListener('beforetoggle', event => {
+        const opening = event.newState === 'open';
+        menuTrigger?.setAttribute('aria-expanded', String(opening));
+        if (opening) menu.style.visibility = 'hidden';
+      });
+      menu.addEventListener('toggle', () => {
+        if (!menuTrigger || !menu.matches(':popover-open')) return;
+        const { top, bottom, right } = menuTrigger.getBoundingClientRect();
+        menu.style.left = Math.max(8, right - menu.offsetWidth) + 'px';
+        menu.style.top = (bottom + menu.offsetHeight + 6 <= innerHeight ? bottom + 6 : Math.max(8, top - menu.offsetHeight - 6)) + 'px';
+        menu.style.visibility = '';
+        $('btnEditParagraph').focus({ preventScroll: true });
+      });
+      $('transcriptScroll').addEventListener('scroll', () => {
+        if (menu.matches(':popover-open')) menu.hidePopover();
+      }, { passive: true });
+      $('btnEditParagraph').onclick = () => {
+        const trigger = menuTrigger;
+        menu.hidePopover();
+        openEditor(trigger.closest('.utterance'), trigger);
+      };
+      $('btnCancelTranscriptEdit').onclick = () => dialog.close();
+      dialog.addEventListener('cancel', event => { if (save.disabled) event.preventDefault(); });
+      dialog.addEventListener('close', () => {
+        if (dialog.open || !editing) return;
+        const { opener } = editing;
+        editing = null;
+        (opener?.getClientRects().length ? opener : $('transcriptScroll')).focus({ preventScroll: true });
+      });
+      $('transcriptEditForm').onsubmit = async event => {
+        event.preventDefault();
+        if (!editing || save.disabled) return;
+        const text = input.value.trim();
+        if (!text) { showError('请输入段落文字。'); return; }
+        const { recording, group } = editing;
+        const revision = {
+          id: group.edit?.id || crypto.randomUUID(), recordingId: recording.id, text, updatedAt: Date.now(),
+          members: group.members.map(member => member.id), signature: group.signature,
+        };
+        const model = getTranscriptModel();
+        const current = model?.groups[model.idToGroup.get(group.key)];
+        const changed = current?.signature !== group.signature;
+        const reviewed = changed ? [] : group.conflicts.slice(0, 1);
+        const reviewedIds = new Set(reviewed.map(previous => previous.id));
+        save.disabled = $('btnCancelTranscriptEdit').disabled = true;
+        try {
+          await transcriptModel.edits.save(revision, reviewed);
+          recording.localEdits = (recording.localEdits || []).filter(previous => previous.id !== revision.id)
+            .map(previous => reviewedIds.has(previous.id) ? { ...previous, reviewed: true } : previous).concat(revision);
+          if (recording === state.selected) renderTranscript();
+          dialog.close();
+          toast(changed ? '已保存草稿，段落有更新，请重新核对' : '校订已保存');
+        } catch (_) {
+          showError('无法保存校订，请检查浏览器存储。');
+        } finally {
+          save.disabled = $('btnCancelTranscriptEdit').disabled = false;
+        }
+      };
+    }
+
+    function initTranscriptInteractions() {
+      const pane = $('transcriptScroll');
+      pane.addEventListener('scroll', observeTranscriptScroll, { passive: true });
+      const browsePlayback = () => {
+        if (state.audioUrl && state.followPlayback) pausePlaybackFollowing();
+      };
+      pane.addEventListener('wheel', event => { if (event.deltaY) browsePlayback(); }, { passive: true });
+      pane.addEventListener('touchmove', browsePlayback, { passive: true });
+      pane.addEventListener('keydown', event => {
+        if (['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown'].includes(event.key)) browsePlayback();
+      });
+      $('btnBackToPlayback').onclick = () => {
+        pane.focus({ preventScroll: true });
+        resumePlaybackFollowing();
+        followPlaybackPosition();
+      };
+
+      $('btnTranscriptSearch').onclick = () => {
+        if (state.midTab !== 'transcript') {
+          switchTab('transcript');
+          setTranscriptSearch(true);
+        } else {
+          setTranscriptSearch(!state.searchExpanded);
+        }
+      };
+      $('transcriptTools').addEventListener('keydown', event => {
+        if (event.key === 'Escape' && !event.isComposing) {
+          event.preventDefault();
+          setTranscriptSearch(false);
+        }
+      });
+      $('btnRawTranscript').onclick = () => toggleRawTranscript(!state.rawTranscript);
+      $('btnExitRawTranscript').onclick = () => {
+        toggleRawTranscript(false);
+        $('meetingMenu').querySelector('summary').focus({ preventScroll: true });
+      };
+
+      const input = $('transcriptSearch');
+      input.addEventListener('input', () => {
+        refreshTranscriptSearch();
+        locateTranscriptMatch();
+      });
+      input.addEventListener('keydown', (event) => {
+        if (event.key !== 'Enter' || event.isComposing) return;
+        event.preventDefault();
+        stepTranscriptSearch(event.shiftKey ? -1 : 1);
+      });
+      const navigation = [[$('btnPreviousTranscriptMatch'), -1], [$('btnNextTranscriptMatch'), 1]];
+      for (const [button, direction] of navigation) {
+        button.onmousedown = (event) => {
+          if (document.activeElement === input) event.preventDefault();
+        };
+        button.onclick = () => stepTranscriptSearch(direction);
+      }
+      $('btnClearTranscriptSearch').onclick = () => {
+        input.value = '';
+        refreshTranscriptSearch();
+        input.focus({ preventScroll: true });
+      };
     }
 
     function getThreshold() {
@@ -988,9 +2084,32 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
     function getHotword() {
       return state.asrHotwords ? $('settingHotword').value.trim() : '';
     }
+
+    const LLM_CORRECTION_KEY = 'echopass_llm_correction';
+    let llmCorrectionPreference = null;
+    try {
+      const saved = localStorage.getItem(LLM_CORRECTION_KEY);
+      if (saved === 'true' || saved === 'false') llmCorrectionPreference = saved === 'true';
+    } catch (_) {}
+
+    $('llmCorrectionSwitch').onchange = (event) => {
+      llmCorrectionPreference = event.target.checked;
+      try { localStorage.setItem(LLM_CORRECTION_KEY, String(llmCorrectionPreference)); } catch (_) {}
+    };
+
+    function llmCorrectionEnabled(health, preference) {
+      return health.llm_correction_available === true && (preference ?? (health.llm_correction === true));
+    }
+
     function applyAsrHealth(health) {
       state.asrHotwords = !!health.asr_hotwords;
       $('hotwordSettings').classList.toggle('hidden', !state.asrHotwords);
+      const correction = $('llmCorrectionSwitch');
+      correction.disabled = health.llm_correction_available !== true;
+      correction.checked = llmCorrectionEnabled(health, llmCorrectionPreference);
+      $('llmCorrectionDescription').textContent = correction.disabled
+        ? '请先在服务端配置 LLM 接口和模型。'
+        : '开启后，LLM 会尝试纠正转录中的错词。从下一条录音生效。';
     }
     function createMeetingSegments(vad, recording, maxSegmentSec) {
       const hardMaxSec = maxSegmentSec ?? Infinity;
@@ -1023,7 +2142,7 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
         pending++;
         const params = new URLSearchParams({
           sample_rate: String(sampleRate), session_id: recording.id, threshold: String(recording.speakerThreshold),
-          is_final: 'true', offset_ms: String(startMs),
+          is_final: 'true', offset_ms: String(startMs), llm_correction: String(recording.llmCorrection),
         });
         const hw = getHotword();
         if (hw) params.set('hotword', hw);
@@ -1060,21 +2179,69 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       return { feed, flush, finish() { flush(); return queue; } };
     }
 
+    const captureWave = EchoPassCaptureWaveform.create(
+      $('captureWaveform'), $('captureInputWaiting'), $('captureInputQuality'), sharedMic.sampleRate,
+    );
+
     function renderCaptureControls() {
       const recording = state.capture;
-      const interactive = state.liveRunning && !state.liveStopping;
+      const selected = state.selected;
+      const current = Boolean(recording && recording === state.selected);
+      const saving = !state.audioUrl && (current && state.liveStopping || selected?.saving);
+      const interactive = current && !state.audioUrl && state.liveRunning && !saving;
+      const unreadable = !selected?.loaded && Boolean(selected?.loadError);
+      const retry = selected?.source !== 'upload' && !current && !state.audioUrl && !saving
+        && (unreadable || selected?.loaded && !selected.saved_at);
+      const footer = $('captureBar');
       const status = $('recStatus');
-      status.className = 'rec-status' + (interactive && !state.livePaused ? ' recording' : '');
-      const label = recording ? recordingStatus(recording) : '';
+      const play = $('btnAudioPlay');
+      const pause = $('btnRecPause');
+      const stop = $('btnRecStop');
+      const retryButton = $('btnRetrySave');
+      const focused = document.activeElement;
+      const footerState = saving ? 'saving' : interactive ? (state.livePaused ? 'paused' : 'recording')
+        : retry ? (unreadable || selected.saveError ? 'failed' : 'incomplete') : '';
+      const label = {
+        recording: '录制中', paused: '已暂停', saving: '正在保存…',
+        failed: unreadable ? '读取失败' : '保存失败', incomplete: '未完成',
+      }[footerState] || '';
+      footer.hidden = !footerState;
+      footer.dataset.state = status.dataset.state = footerState;
       if (status.textContent !== label) status.textContent = label;
-      status.hidden = !recording;
-      $('recTimer').hidden = !recording;
+      const timer = recording ? fmtHMS(recording.duration_sec) : '00:00:00';
+      const timerLabel = $('recTimer');
+      timerLabel.hidden = !(interactive || (current && saving));
+      if (timerLabel.textContent !== timer) timerLabel.textContent = timer;
       $('btnRecStart').disabled = state.starting;
-      $('recStartLabel').textContent = state.starting ? '正在启动…' : '新建录音';
-      $('btnRecPause').hidden = !interactive;
-      $('btnRecPause').textContent = state.livePaused ? '继续录音' : '暂停';
-      $('btnRecStop').hidden = !interactive;
-      updateRecordingPresentation();
+      $('recStartIcon').hidden = state.starting || Boolean(recording);
+      $('recStartLabel').textContent = state.starting ? '正在启动…' : recording ? '查看当前录音' : '新建录音';
+      pause.hidden = stop.hidden = !interactive;
+      const pauseLabel = state.livePaused ? '继续录音' : '暂停';
+      if (pause.textContent !== pauseLabel) pause.textContent = pauseLabel;
+      $('captureInput').hidden = !interactive;
+      captureWave.setMode(interactive ? (state.livePaused ? 'paused' : 'live') : 'off');
+      $('captureActions').hidden = !interactive && !retry;
+      retryButton.hidden = !retry;
+      retryButton.textContent = unreadable ? '重新读取' : '重试保存';
+      $('chatWakeState').hidden = !interactive;
+      const warning = $('captureUploadWarning');
+      const warningText = interactive ? recording.uploadWarning || '' : '';
+      if (warning.textContent !== warningText) warning.textContent = warningText;
+      warning.hidden = !warningText;
+      const error = $('recordingSaveError');
+      const errorText = retry ? selected.saveError || selected.loadError || '' : '';
+      if (error.textContent !== errorText) error.textContent = errorText;
+      error.hidden = !errorText;
+      $('btnReturnToCapture').hidden = !recording || current;
+      const mobileStatus = $('mobileCaptureStatus');
+      mobileStatus.hidden = !recording;
+      if (recording) mobileStatus.textContent = state.liveStopping ? '保存中' : state.livePaused ? '已暂停' : '录制中';
+      if (recording && !current) {
+        $('captureReturnTimer').textContent = timer;
+      }
+      if (saving && (focused === stop || focused === retryButton)) status.focus({ preventScroll: true });
+      if (focused === status && state.audioUrl) play.focus({ preventScroll: true });
+      else if (focused === status && retry) retryButton.focus({ preventScroll: true });
     }
 
     function showRecordError(message) {
@@ -1085,7 +2252,6 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
 
     function updateCaptureDuration(recording) {
       recording.duration_sec = recording.audio.durationSec;
-      $('recTimer').textContent = fmtHMS(recording.duration_sec);
       updateRecordingPresentation();
     }
 
@@ -1099,6 +2265,7 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
       const params = new URLSearchParams({
         session_id: recording.id, sample_rate: String(sharedMic.sampleRate), threshold: String(recording.speakerThreshold),
+        llm_correction: String(recording.llmCorrection),
       });
       const hotword = getHotword();
       if (hotword) params.set('hotword', hotword);
@@ -1163,9 +2330,10 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       state.starting = true;
       const speakerEnabled = speakerIdentificationEnabled;
       const speakerThreshold = getThreshold();
+      const correctionPreference = llmCorrectionPreference;
       const participants = speakerEnabled ? [...participantsSelected] : [];
       showRecordError('');
-      renderCaptureControls();
+      updateRecordingPresentation();
       let release;
       try {
         if (!state.libraryReady) {
@@ -1183,26 +2351,29 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
           if (!remaining) return;
           const data = remaining < frame.length ? frame.subarray(0, remaining) : frame;
           recording.audio.append(data);
+          if (!state.liveStopping) captureWave.append(data);
           if (state.meetingSegments) state.meetingSegments.feed(data, rate);
           else if (state.wsAsr?.readyState === WebSocket.OPEN) state.wsAsr.send(data);
         });
 
         state.createRequestId ||= crypto.randomUUID();
         const metadata = await api('/api/recordings', jsonRequest('POST', {
-          request_id: state.createRequestId, title: '录音 ' + dateLabel(Date.now()),
+          request_id: state.createRequestId,
           participants, speaker_identification_enabled: speakerEnabled,
         }));
         state.createRequestId = null;
         const recording = rememberRecording(metadata);
         recording.loaded = true;
         recording.speakerThreshold = speakerThreshold;
+        recording.llmCorrection = llmCorrectionEnabled(health, correctionPreference);
         recording.releaseLock = release;
         state.capture = recording;
         recording.captureStatus = 'recording';
+        captureWave.reset();
         recording.audio = libraryAudio.capture(recording, api, (message) => {
           if (state.capture === recording && !state.liveStopping && !recording.uploadWarning) {
-            recording.uploadWarning = true;
-            showRecordError(message);
+            recording.uploadWarning = message;
+            if (state.selected === recording) renderCaptureControls();
           }
         });
         if (health.asr_streaming) {
@@ -1220,7 +2391,7 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
         state.liveRunning = true;
         state.livePaused = false;
         await rememberSelection(recording);
-        $('recTimer').textContent = '00:00:00';
+        $('libraryDrawer').close();
         state.liveTimer = setInterval(() => {
           if (state.livePaused) return;
           updateCaptureDuration(recording);
@@ -1239,17 +2410,17 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
         showRecordError('开始录音失败。' + reason);
       } finally {
         state.starting = false;
-        renderCaptureControls();
+        updateRecordingPresentation();
       }
     }
 
     function pauseLive() {
       if (!state.liveRunning || state.livePaused || state.liveStopping) return;
       state.livePaused = true;
+      captureWave.pause();
       state.capture.captureStatus = 'paused';
       updateCaptureDuration(state.capture);
       state.meetingSegments?.flush();
-      renderCaptureControls();
       if (state.capture === state.selected) renderTranscript();
     }
 
@@ -1257,23 +2428,28 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       if (!state.liveRunning || !state.livePaused || state.liveStopping) return;
       state.livePaused = false;
       state.capture.captureStatus = 'recording';
-      renderCaptureControls();
+      updateRecordingPresentation();
       if (state.capture === state.selected) renderTranscript();
     }
 
     async function publishRecording(recording, count) {
       if (!count) throw new Error('没有已收到的音频分块');
-      const data = await api(recordingPath(recording, '/complete'), {
+      const titleRevision = recording.titleRevision;
+      const { title, ...data } = await api(recordingPath(recording, '/complete'), {
         ...jsonRequest('POST', { chunk_count: count }), signal: AbortSignal.timeout(120000),
       });
       Object.assign(recording, data);
+      if (recording.titleRevision === titleRevision) recording.title = title;
       // Completion is already committed. Details can be read again independently.
       recording.audio_url = recordingPath(recording, '/audio');
       recording.saveError = '';
       recording.captureStatus = null;
       try { await loadRecording(recording); }
       catch (_) {
-        if (state.selected === recording) loadAudioPlayer(recording);
+        if (state.selected === recording) {
+          loadAudioPlayer(recording);
+          renderRecordingHeader();
+        }
       }
       if (recording.transcriptLines.length) {
         Promise.resolve(recording.summaryRequest).then(() => refreshSummary(recording));
@@ -1285,7 +2461,7 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       if (!recording || !state.liveRunning || state.liveStopping) return;
       state.liveStopping = true;
       recording.captureStatus = 'saving';
-      renderCaptureControls();
+      updateRecordingPresentation();
       showRecordError('');
       $('chatWakeState').hidden = true;
       clearInterval(state.liveTimer);
@@ -1319,7 +2495,7 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
         state.meetingSegments = null;
         state.capture = null;
         state.liveRunning = state.liveStopping = state.livePaused = false;
-        renderCaptureControls();
+        updateRecordingPresentation();
         if (recording === state.selected) renderTranscript(true);
       }
     }
@@ -1354,15 +2530,25 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       }
     }
 
-    $('btnRecStart').onclick = startLive;
-    $('btnRecPause').onclick = () => state.livePaused ? resumeLive() : pauseLive();
-    $('btnRecStop').onclick = stopLive;
+    function returnToCapture() {
+      if (!state.capture || state.capture === state.selected) return;
+      $('libraryDrawer').close();
+      rememberSelection(state.capture);
+      const target = $('btnRecPause').hidden ? $('transcriptScroll') : $('btnRecPause');
+      target.focus({ preventScroll: true });
+    }
+
+    $('btnRecStart').onclick = () => state.capture ? returnToCapture() : startLive();
+    $('btnRecPause').onclick = () => {
+      if (state.capture === state.selected) state.livePaused ? resumeLive() : pauseLive();
+    };
+    $('btnRecStop').onclick = () => { if (state.capture === state.selected) stopLive(); };
     $('btnRetrySave').onclick = () => {
       const recording = state.selected;
       if (recording?.loaded) retrySave(recording);
       else if (recording) loadRecording(recording).catch((error) => toast('无法读取录音。' + error.message));
     };
-    $('btnReturnToCapture').onclick = () => { if (state.capture) rememberSelection(state.capture); };
+    $('btnReturnToCapture').onclick = returnToCapture;
 
     // ═══════════════════════════════════════════════════
     // 6) AI 纪要（自动刷新、手动生成与重试）
@@ -1376,7 +2562,8 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
     function updateSummaryToolbar() {
       const recording = state.selected;
       const btn = $('btnSummaryRefresh');
-      btn.disabled = !recording?.transcriptLines.length || Boolean(recording.summaryRequest);
+      btn.disabled = !recording?.transcriptLines.length || Boolean(recording.summaryRequest) ||
+        recording.source === 'upload' && !recording.saved_at;
       btn.textContent = recording?.summaryRequest ? '正在生成…' : recording?.summaryError ? '重试生成'
         : recording?.summaryData ? '重新生成' : '生成纪要';
       const error = $('summaryError');
@@ -1399,7 +2586,6 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
           recording.summary = result;
           recording.summaryData = result.result;
           recording.summaryLastTs = Date.parse(result.generated_at);
-          recording.title = result.title || recording.title;
           return result;
         }).catch((error) => {
           recording.summaryError = '纪要生成失败。' + error.message;
@@ -1418,6 +2604,7 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       const s = state.selected?.summaryData;
       const box = $('summaryContent');
       const placeholder = $('summaryPlaceholder');
+      placeholder.textContent = missingImportedTranscript(state.selected) ? '暂无转录可生成会议纪要' : '有转录后即可生成会议纪要';
       if (!s) {
         box.classList.add('hidden');
         placeholder.classList.remove('hidden');
@@ -1817,6 +3004,7 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
         }
         recording.chatMessages.push({ role: 'user', text }, { role: 'bot', text: reply || '（模型无回复）' });
         if (recording === state.selected) renderChatHistory();
+        noteChatReply(recording);
       } finally {
         recording.wakeChatInFlight = false;
         recording.chatRevision++;
@@ -1946,7 +3134,7 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
           recording.chatDraft = trimmed;
           if (state.selected !== recording) return;
           inp.value = trimmed;
-          if ($('chatDrawer').open) inp.focus({ preventScroll: true });
+          if (chatVisible()) inp.focus({ preventScroll: true });
           try { inp.setSelectionRange(trimmed.length, trimmed.length); } catch (_) {}
           feedback = '已填入输入框，可编辑后发送';
         } else {
@@ -2247,7 +3435,7 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       refreshSpeakers();
       $('liveSessionIdLabel').textContent = state.selected?.id || '—';
     });
-    bindDrawer($('chatDrawer'), $('btnChatOpen'), $('btnChatClose'));
+
 
     async function refreshHealth() {
       const grid = $('healthGrid');
@@ -2280,7 +3468,6 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
           })()] : ['warn', '待加载']],
           ['存储', h.persistence === 'postgresql' ? ['ok', 'PostgreSQL'] : ['warn', '内存']],
           ['设备', ['ok', String(h.device || '—')]],
-          ['LLM 纠错', h.llm_correction ? ['ok', '开启'] : ['warn', '关闭']],
           ['已注册', ['ok', (h.speakers || []).length + ' 人']],
         ];
         grid.innerHTML = cards.map(([k, [cls, v]]) =>
@@ -2288,6 +3475,9 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
         ).join('');
       } catch (e) {
         grid.innerHTML = '<div class="health-card"><div class="k">状态</div><div class="v down">无法连接：' + escHtml(e.message) + '</div></div>';
+        if ($('llmCorrectionSwitch').disabled) {
+          $('llmCorrectionDescription').textContent = '暂时无法读取服务配置。';
+        }
       }
     }
     async function refreshSpeakers() {
@@ -2631,12 +3821,113 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
     // ═══════════════════════════════════════════════════
     // 10) 中栏 Tab 切换
     // ═══════════════════════════════════════════════════
-    function initTabs() {
-      const tabs = [...document.querySelectorAll('.tab-btn')];
-      tabs.forEach((tab) => {
-        tab.addEventListener('click', () => switchTab(tab.dataset.tab));
-        tab.addEventListener('keydown', (event) => {
-          const visible = tabs.filter((candidate) => !candidate.hidden);
+    const toolTabs = { summary: 'tabSummary', chapters: 'tabChapters', chat: 'btnChatOpen' };
+    const narrowWorkbench = matchMedia('(max-width: 760px)');
+    const wideWorkbench = matchMedia('(min-width: 1080px)');
+    let desktopToolsChoice = null;
+    let locateFromTools = false;
+
+    function toolsVisible() {
+      return !$('toolsSidebar').hidden && (!narrowWorkbench.matches || $('toolsDrawer').open);
+    }
+
+    function chatVisible() {
+      return toolsVisible() && !$('chatDrawer').hidden;
+    }
+
+    function syncResponsivePanels() {
+      const shell = $('appShell');
+      const sidebar = $('recordingSidebar');
+      const tools = $('toolsSidebar');
+      const recordingMenu = $('recordingActionsMenu');
+      const mobile = narrowWorkbench.matches;
+      $('btnLibraryClose').hidden = !mobile;
+      if (mobile) {
+        if (sidebar.parentElement !== $('libraryDrawer')) $('libraryDrawer').append(sidebar, recordingMenu);
+        if (tools.parentElement !== $('toolsDrawer')) $('toolsDrawer').append(tools);
+        tools.hidden = false;
+        $('btnToolsOpen').hidden = false;
+      } else {
+        $('libraryDrawer').close();
+        $('toolsDrawer').close();
+        if (sidebar.parentElement !== shell) {
+          shell.insertBefore(sidebar, shell.querySelector('main'));
+          document.body.append(recordingMenu);
+        }
+        if (tools.parentElement !== shell) shell.append(tools);
+        tools.hidden = !(desktopToolsChoice ?? wideWorkbench.matches);
+        $('btnToolsOpen').hidden = !tools.hidden;
+      }
+      $('btnToolsOpen').setAttribute('aria-expanded', String(mobile ? $('toolsDrawer').open : !tools.hidden));
+      if (chatVisible()) restoreChatScroll();
+    }
+
+    function initWorkbenchPanels() {
+      const library = $('libraryDrawer');
+      const tools = $('toolsDrawer');
+      const libraryButton = $('btnLibraryOpen');
+      const toolsButton = $('btnToolsOpen');
+      libraryButton.onclick = () => {
+        library.showModal();
+        libraryButton.setAttribute('aria-expanded', 'true');
+        $('btnLibraryClose').focus({ preventScroll: true });
+      };
+      $('btnLibraryClose').onclick = () => library.close();
+      toolsButton.onclick = () => {
+        if (narrowWorkbench.matches) tools.showModal();
+        else desktopToolsChoice = true;
+        syncResponsivePanels();
+        setToolsTab(state.toolsTab);
+        ($(toolTabs[state.toolsTab]).disabled ? $('btnToolsClose') : $(toolTabs[state.toolsTab])).focus({ preventScroll: true });
+      };
+      $('btnToolsClose').onclick = () => {
+        if (narrowWorkbench.matches) {
+          tools.close();
+        } else {
+          desktopToolsChoice = false;
+          syncResponsivePanels();
+          toolsButton.focus({ preventScroll: true });
+        }
+      };
+      for (const [drawer, opener] of [[library, libraryButton], [tools, toolsButton]]) {
+        drawer.addEventListener('click', event => {
+          if (event.target !== drawer) return;
+          const { left, right } = drawer.getBoundingClientRect();
+          if (event.clientX < left || event.clientX > right) drawer.close();
+        });
+        drawer.addEventListener('close', () => {
+          opener.setAttribute('aria-expanded', 'false');
+          if (narrowWorkbench.matches && !(drawer === tools && locateFromTools) &&
+              (document.activeElement === document.body || drawer.contains(document.activeElement))) {
+            opener.focus({ preventScroll: true });
+          }
+          if (drawer === tools) locateFromTools = false;
+        });
+      }
+      narrowWorkbench.addEventListener('change', syncResponsivePanels);
+      wideWorkbench.addEventListener('change', syncResponsivePanels);
+      const pane = $('transcriptScroll');
+      new ResizeObserver(() => {
+        if (!pane.offsetWidth) return;
+        pane.closest('main').style.setProperty('--scroll-rail', (pane.offsetWidth - pane.clientWidth) / 2 + 'px');
+        followPlaybackPosition(true);
+      }).observe(pane);
+      $('recordingSearch').addEventListener('input', renderRecordingList);
+      function refreshOnNextDay() {
+        const midnight = new Date();
+        midnight.setHours(24, 0, 0, 50);
+        setTimeout(() => { renderRecordingList(); refreshOnNextDay(); }, midnight - Date.now());
+      }
+      refreshOnNextDay();
+      syncResponsivePanels();
+    }
+
+    function bindTabs(tabList, activate) {
+      const tabs = [...$(tabList).querySelectorAll('.tab-btn')];
+      for (const tab of tabs) {
+        tab.addEventListener('click', () => activate(tab.dataset.tab));
+        tab.addEventListener('keydown', event => {
+          const visible = tabs.filter(candidate => !candidate.hidden && !candidate.disabled);
           const index = visible.indexOf(tab);
           const next = {
             ArrowRight: (index + 1) % visible.length,
@@ -2644,18 +3935,44 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
             Home: 0,
             End: visible.length - 1,
           }[event.key];
-          if (next === undefined) return;
+          if (next === undefined || !visible[next]) return;
           event.preventDefault();
-          switchTab(visible[next].dataset.tab);
+          activate(visible[next].dataset.tab);
           visible[next].focus();
         });
+      }
+    }
+
+    function displayTab(list, name) {
+      $(list).querySelectorAll('.tab-btn').forEach(tab => {
+        const active = tab.dataset.tab === name;
+        tab.setAttribute('aria-selected', String(active));
+        tab.tabIndex = active && !tab.disabled ? 0 : -1;
+        $(tab.getAttribute('aria-controls')).hidden = !active;
       });
+    }
+
+    function setToolsTab(name, request = true) {
+      state.toolsTab = $(toolTabs[name]).disabled ? 'summary' : name;
+      displayTab('toolsTabs', state.toolsTab);
+      if (state.toolsTab === 'summary') renderSummary();
+      if (state.toolsTab === 'chat') restoreChatScroll();
+      if (state.toolsTab === 'chapters') {
+        EchoPassChapters.renderChapters();
+        if (request && state.selected && !state.selected.chaptersData && !state.selected.chaptersError && selectedLines().length) {
+          EchoPassChapters.requestChapters();
+        }
+      }
+    }
+
+    function initTabs() {
+      bindTabs('transcriptTabs', switchTab);
+      bindTabs('toolsTabs', name => setToolsTab(name));
       const pane = $('transcriptScroll');
-      pane.addEventListener('scroll', () => {
-        if (state.midTab !== 'transcript') return;
-        state.followTranscript = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 40;
-        updateLatestButton();
-      }, { passive: true });
+      $('speakersStats').addEventListener('click', event => {
+        const target = event.target.closest('button[data-line]');
+        if (target) scrollTranscriptToLineIdx(Number(target.dataset.line));
+      });
       $('btnLatest').onclick = () => {
         pane.focus({ preventScroll: true });
         followLatest();
@@ -2663,14 +3980,24 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       $('recordingList').addEventListener('click', (event) => {
         const button = event.target.closest('button[data-recording-id]');
         const recording = state.recordings.get(button?.dataset.recordingId);
-        if (recording) rememberSelection(recording);
+        if (recording) {
+          $('libraryDrawer').close();
+          rememberSelection(recording);
+        }
       });
       $('transcriptList').addEventListener('click', (event) => {
-        const time = event.target.closest('button.utterance-time');
-        if (!time || !state.audioUrl) return;
-        const idx = Number(time.closest('.utterance').dataset.lineIdx);
-        const startMs = transcriptStartMs(selectedLines()[idx]);
-        if (startMs !== null) seekAudioTo(startMs / 1000);
+        const button = event.target.closest('button.utterance-time, button.utterance-search-play');
+        if (!button || !state.audioUrl) return;
+        const row = button.closest('.utterance');
+        const group = getTranscriptModel()?.groups[Number(row.dataset.groupIdx)];
+        if (!group || row.classList.contains('partial')) return;
+        const searchReplay = button.classList.contains('utterance-search-play');
+        const current = transcriptSearch.hits[transcriptSearch.current];
+        const hit = current?.row === row ? current : transcriptSearch.hits.find(entry => entry.row === row);
+        const startMs = searchReplay && hit ? transcriptModel.hitTime(group, hit.offset, transcriptSearch.query.length) : group.start;
+        if (startMs === null) return;
+        seekAudioTo(startMs / 1000);
+        if (searchReplay) playSelectedAudio();
       });
       const menus = [...document.querySelectorAll('.action-menu')];
       for (const menu of menus) {
@@ -2694,45 +4021,51 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
 
     function updateSpeakerTab() {
       const tab = $('tabSpeakers');
-      tab.hidden = !state.selected?.speaker_identification_enabled;
+      tab.hidden = !showSpeakerTab();
       if (tab.hidden && state.midTab === 'speakers') switchTab('transcript');
     }
 
     function switchTab(name) {
-      $('tabSpeakers').hidden = !state.selected?.speaker_identification_enabled;
+      $('tabSpeakers').hidden = !showSpeakerTab();
       if (name === 'speakers' && $('tabSpeakers').hidden) name = 'transcript';
       state.midTab = name;
-      document.querySelectorAll('.tab-btn').forEach((tab) => {
-        const active = tab.dataset.tab === name;
-        tab.setAttribute('aria-selected', String(active));
-        tab.tabIndex = active ? 0 : -1;
-        $(tab.getAttribute('aria-controls')).hidden = !active;
-      });
-      if (name === 'summary') renderSummary();
-      else if (name === 'chapters') {
-        EchoPassChapters.renderChapters();
-        if (state.selected && !state.selected.chaptersData && !state.selected.chaptersError && selectedLines().length) {
-          EchoPassChapters.requestChapters();
-        }
-      } else if (name === 'speakers') renderSpeakersStats();
-      else if (name === 'transcript') renderTranscript();
+      displayTab('transcriptTabs', name);
+      if (name === 'speakers') renderSpeakersStats();
+      else {
+        state.transcriptScrollTop = $('transcriptScroll').scrollTop;
+        renderTranscript();
+        followPlaybackPosition();
+      }
     }
 
-    function scrollTranscriptToLineIdx(idx) {
-      const target = $('transcriptList').children[idx];
-      if (!target || idx >= selectedLines().length) return;
+    function showSpeakerTab() {
+      const recording = state.selected;
+      return Boolean(recording?.speaker_identification_enabled &&
+        (recording.source !== 'upload' || recording.saved_at && recording.transcriptLines.some(line => matchedSpeaker(line, recording))));
+    }
+
+    function missingImportedTranscript(recording) {
+      return recording?.source === 'upload' && recording.loaded && recording.saved_at && !recording.transcriptLines.length;
+    }
+
+    function scrollTranscriptToLineIdx(idx, followsAudio = false) {
+      const model = getTranscriptModel();
+      const group = model?.groups[transcriptModel.nearestGroup(model, idx, selectedLines().length)];
+      if (!group) return;
       state.followTranscript = false;
-      const previousIdx = state.locatedLineIdx;
-      const previous = $('transcriptList').children[previousIdx];
-      previous?.classList.remove('located');
-      state.locatedLineIdx = idx;
+      if (state.audioUrl && !followsAudio) pausePlaybackFollowing();
+      state.locatedLineIdx = group.first;
+      if ($('toolsDrawer').open) {
+        locateFromTools = true;
+        $('toolsDrawer').close();
+      }
       if (state.midTab !== 'transcript') switchTab('transcript');
+      const target = transcriptView.rows.get(group.key);
+      $('transcriptList').querySelector('.located')?.classList.remove('located');
       target.classList.add('located');
       target.tabIndex = -1;
       target.focus({ preventScroll: true });
-      const pane = $('transcriptScroll');
-      pane.scrollTop += target.getBoundingClientRect().top - pane.getBoundingClientRect().top
-        - Math.max(16, (pane.clientHeight - target.offsetHeight) / 3);
+      positionInTranscript(target);
       updateLatestButton();
     }
 
@@ -2753,6 +4086,7 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       const audio = $('sessionAudio');
       try { audio.pause(); } catch (_) {}
       state.audioUrl = null;
+      updatePlaybackFollowButton();
       audio.removeAttribute('src');
       audio.load && audio.load();
       $('audioCur').textContent = '00:00';
@@ -2762,14 +4096,12 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       $('btnAudioBack15').disabled = true;
       $('btnAudioFwd15').disabled = true;
       $('btnAudioPlay').disabled = true;
-      $('btnAudioSpeed').disabled = true;
       state.audioPlayRateIdx = 0;
-      $('btnAudioSpeed').textContent = '1×';
-      $('btnAudioSpeed').setAttribute('aria-label', '播放速度 1 倍');
+      renderAudioSpeed();
       setAudioPlayingLabel(false);
       $('audioPlayer').hidden = true;
-      $('audioDetails').hidden = true;
-      $('btnAudioDetails').setAttribute('aria-expanded', 'false');
+      $('waveform').hidden = true;
+      $('audioSpeedMenu').open = false;
       state.activeLineIdx = -1;
       state.audioSeeking = false;
     }
@@ -2784,13 +4116,20 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       $('btnAudioPlay').disabled = false;
       $('btnAudioBack15').disabled = false;
       $('btnAudioFwd15').disabled = false;
-      $('btnAudioSpeed').disabled = false;
       $('audioPlayer').hidden = false;
       $('audioDur').textContent = fmtMS(recording.duration_sec);
+      if (!recording.peaks && !recording.peaksRequest) {
+        recording.peaksRequest = api(recordingPath(recording, '/waveform')).then(({ peaks }) => {
+          recording.peaks = Array.isArray(peaks) ? peaks : [];
+          if (state.selected === recording) drawWaveform();
+        }).catch(() => {}).finally(() => { recording.peaksRequest = null; });
+      }
+      drawWaveform();
     }
 
     function setAudioPlayingLabel(playing) {
-      $('btnAudioPlay').textContent = playing ? '暂停' : '播放';
+      $('btnAudioPlay').dataset.playing = String(playing);
+      $('btnAudioPlay').setAttribute('aria-label', playing ? '暂停' : '播放');
     }
 
     function audioCurrentSec() {
@@ -2804,140 +4143,149 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       return state.selected?.duration_sec || 0;
     }
 
+    function updateActiveParagraph(redraw = false) {
+      const groups = getTranscriptModel()?.groups || [];
+      const ms = audioCurrentSec() * 1000;
+      const idx = state.audioUrl ? groups.findLastIndex(group =>
+        group.start !== null && group.playbackEnd !== null && group.start <= ms && ms <= group.playbackEnd,
+      ) : -1;
+      const list = $('transcriptList');
+      const previous = list.querySelector('.playback-active');
+      const current = list.children[idx];
+      if (previous !== current) {
+        previous?.classList.remove('playback-active');
+        current?.classList.add('playback-active');
+      }
+      if (redraw) {
+        const located = transcriptModel.nearestGroup(getTranscriptModel(), state.locatedLineIdx, selectedLines().length);
+        list.querySelector('.located')?.classList.remove('located');
+        if (state.locatedLineIdx >= 0) list.children[located]?.classList.add('located');
+      }
+      state.activeLineIdx = idx;
+      if (current && (redraw || previous !== current)) followPlaybackPosition(previous === current);
+    }
+
+    function renderAudioProgress(cur) {
+      const dur = audioTotalSec();
+      const pct = dur > 0 ? Math.max(0, Math.min(1, cur / dur)) : 0;
+      const range = $('audioRange');
+      $('audioCur').textContent = fmtMS(cur);
+      $('audioDur').textContent = fmtMS(dur);
+      $('audioFill').style.width = (pct * 100).toFixed(2) + '%';
+      range.value = String(Math.round(pct * 1000));
+      range.setAttribute('aria-valuetext', fmtMS(cur) + ' / ' + fmtMS(dur));
+      drawWaveform();
+    }
+
     function syncAudioUi() {
       if (!state.audioUrl) return;
-      const cur = audioCurrentSec();
-      const dur = audioTotalSec();
+      observeTranscriptScroll();
       if (!state.audioSeeking) {
-        const pct = dur > 0 ? Math.min(1, cur / dur) : 0;
-        $('audioCur').textContent = fmtMS(cur);
-        $('audioFill').style.width = (pct * 100).toFixed(2) + '%';
-        $('audioRange').value = String(Math.round(pct * 1000));
-        $('audioRange').setAttribute('aria-valuetext', fmtMS(cur) + ' / ' + fmtMS(dur));
+        renderAudioProgress(audioCurrentSec());
+        updateActiveParagraph();
       }
-      if (dur > 0) $('audioDur').textContent = fmtMS(dur);
-
-      const ms = cur * 1000;
-      const idx = selectedLines().findLastIndex((line) => {
-        const start = transcriptStartMs(line);
-        if (start === null || ms < start) return false;
-        const end = line.end_ms ?? (start + (line.duration_sec || 0) * 1000);
-        return ms <= end;
-      });
-      if (idx !== state.activeLineIdx) {
-        const rows = $('transcriptList').children;
-        const previous = state.activeLineIdx;
-        rows[previous]?.classList.remove('playback-active');
-        rows[idx]?.classList.add('playback-active');
-        state.activeLineIdx = idx;
-      }
-      drawWaveform();
     }
 
     function seekAudioTo(sec) {
       const audio = $('sessionAudio');
       const dur = audioTotalSec();
       if (!state.audioUrl || !dur) return;
+      resumePlaybackFollowing();
       audio.currentTime = Math.max(0, Math.min(dur, sec));
       syncAudioUi();
+      followPlaybackPosition();
+    }
+
+    function playSelectedAudio() {
+      $('sessionAudio').play().catch(() => toast('无法播放音频'));
+    }
+
+    function renderAudioSpeed() {
+      const r = state.audioPlayRates[state.audioPlayRateIdx];
+      const label = Number.isInteger(r) ? r.toFixed(1) : String(r);
+      $('btnAudioSpeed').textContent = label + 'x ▾';
+      $('btnAudioSpeed').setAttribute('aria-label', '播放速度 ' + r + ' 倍');
+      $('audioSpeedChoices').querySelectorAll('button').forEach((button, index) => {
+        button.setAttribute('aria-pressed', String(index === state.audioPlayRateIdx));
+      });
     }
 
     function initAudioPlayer() {
       const audio = $('sessionAudio');
-      audio.addEventListener('loadedmetadata', () => syncAudioUi());
-      audio.addEventListener('durationchange', () => syncAudioUi());
-      audio.addEventListener('timeupdate', () => syncAudioUi());
-      audio.addEventListener('play', () => { setAudioPlayingLabel(true); });
-      audio.addEventListener('pause', () => { setAudioPlayingLabel(false); });
-      audio.addEventListener('ended', () => { setAudioPlayingLabel(false); });
+      for (const event of ['loadedmetadata', 'durationchange', 'timeupdate', 'seeked']) audio.addEventListener(event, syncAudioUi);
+      audio.addEventListener('play', () => {
+        if (audio.paused) return;
+        setAudioPlayingLabel(true);
+        resumePlaybackFollowing();
+        syncAudioUi();
+        followPlaybackPosition();
+      });
+      audio.addEventListener('pause', () => setAudioPlayingLabel(false));
+      audio.addEventListener('ended', () => setAudioPlayingLabel(false));
 
-      $('btnAudioPlay').addEventListener('click', () => {
-        if (audio.paused) audio.play().catch(() => toast('无法播放音频'));
-        else audio.pause();
+      $('btnAudioPlay').onclick = () => { if (audio.paused) playSelectedAudio(); else audio.pause(); };
+      $('btnAudioBack15').onclick = () => seekAudioTo(audioCurrentSec() - 15);
+      $('btnAudioFwd15').onclick = () => seekAudioTo(audioCurrentSec() + 15);
+      state.audioPlayRates.forEach((rate, index) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = (Number.isInteger(rate) ? rate.toFixed(1) : rate) + 'x';
+        button.onclick = () => {
+          state.audioPlayRateIdx = index;
+          audio.playbackRate = rate;
+          renderAudioSpeed();
+        };
+        $('audioSpeedChoices').append(button);
       });
-      $('btnAudioBack15').addEventListener('click', () => seekAudioTo(audioCurrentSec() - 15));
-      $('btnAudioFwd15').addEventListener('click', () => seekAudioTo(audioCurrentSec() + 15));
-      $('btnAudioSpeed').addEventListener('click', () => {
-        state.audioPlayRateIdx = (state.audioPlayRateIdx + 1) % state.audioPlayRates.length;
-        const r = state.audioPlayRates[state.audioPlayRateIdx];
-        audio.playbackRate = r;
-        $('btnAudioSpeed').textContent = r + '×';
-        $('btnAudioSpeed').setAttribute('aria-label', '播放速度 ' + r + ' 倍');
-      });
-      const rng = $('audioRange');
-      rng.addEventListener('input', () => {
+      renderAudioSpeed();
+
+      const range = $('audioRange');
+      range.addEventListener('input', () => {
         state.audioSeeking = true;
-        const dur = audioTotalSec();
-        const pct = parseInt(rng.value, 10) / 1000;
-        $('audioFill').style.width = (pct * 100).toFixed(2) + '%';
-        $('audioCur').textContent = fmtMS(pct * dur);
-        rng.setAttribute('aria-valuetext', fmtMS(pct * dur) + ' / ' + fmtMS(dur));
+        renderAudioProgress(Number(range.value) / 1000 * audioTotalSec());
       });
-      rng.addEventListener('change', () => {
-        const dur = audioTotalSec();
-        const pct = parseInt(rng.value, 10) / 1000;
+      range.addEventListener('change', () => {
         state.audioSeeking = false;
-        seekAudioTo(pct * dur);
+        seekAudioTo(Number(range.value) / 1000 * audioTotalSec());
       });
-
-      // 波形 canvas resize
-      const cv = $('waveform');
-      const fitCanvas = () => {
-        const dpr = window.devicePixelRatio || 1;
-        const rect = cv.getBoundingClientRect();
-        if (!rect.width || !rect.height) return;
-        cv.width = Math.max(1, Math.floor(rect.width * dpr));
-        cv.height = Math.max(1, Math.floor(rect.height * dpr));
-        state.waveformCtx = cv.getContext('2d');
-        state.waveformCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        drawWaveform();
-      };
-      $('btnAudioDetails').onclick = () => {
-        const details = $('audioDetails');
-        details.hidden = !details.hidden;
-        $('btnAudioDetails').setAttribute('aria-expanded', String(!details.hidden));
-        if (!details.hidden) {
-          const recording = state.selected;
-          fitCanvas();
-          if (recording && !recording.peaks) {
-            api(recordingPath(recording, '/waveform')).then(({ peaks }) => {
-              recording.peaks = peaks;
-              if (state.selected === recording) drawWaveform();
-            }).catch((error) => {
-              if (state.selected === recording) toast('无法读取波形。' + error.message);
-            });
-          }
-        }
-      };
-      window.addEventListener('resize', fitCanvas);
+      range.addEventListener('pointercancel', () => {
+        state.audioSeeking = false;
+        syncAudioUi();
+      });
+      new ResizeObserver(drawWaveform).observe($('audioProgress'));
     }
 
     function drawWaveform() {
-      const cv = $('waveform');
-      if ($('audioDetails').hidden || !state.waveformCtx) return;
-      const ctx = state.waveformCtx;
-      const width = cv.clientWidth;
-      const height = cv.clientHeight;
+      const canvas = $('waveform');
+      const peaks = state.selected?.peaks;
+      const width = $('audioProgress').clientWidth;
+      canvas.hidden = !state.audioUrl || !peaks?.length || !width;
+      if (canvas.hidden) return;
+      const height = 32;
+      const dpr = window.devicePixelRatio || 1;
+      const w = Math.round(width * dpr);
+      const h = Math.round(height * dpr);
+      if (canvas.width !== w) canvas.width = w;
+      if (canvas.height !== h) canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) { canvas.hidden = true; return; }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, width, height);
-      const peaks = state.selected?.peaks || [];
-      const dur = audioTotalSec();
-      if (!peaks.length || !width || !dur) return;
-
-      const styles = getComputedStyle(cv);
+      const styles = getComputedStyle(canvas);
       const playedColor = styles.getPropertyValue('--accent').trim();
-      const idleColor = styles.getPropertyValue('--muted').trim();
-      const barCount = Math.min(Math.floor(width / 3), peaks.length);
-      const playedX = Math.min(width, audioCurrentSec() / dur * width);
+      const idleColor = styles.getPropertyValue('--wave-idle').trim();
+      const barCount = Math.max(1, Math.min(Math.floor(width / 3.5), peaks.length));
+      const playedX = Number($('audioRange').value) / 1000 * width;
       ctx.lineCap = 'round';
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 2;
       for (let i = 0; i < barCount; i++) {
         const start = Math.floor(i * peaks.length / barCount);
         const end = Math.floor((i + 1) * peaks.length / barCount);
         let peak = 0;
-        for (let j = start; j < end; j++) peak = Math.max(peak, peaks[j]);
-        const amp = Math.max(1.5, peak * height * 0.45);
+        for (let j = start; j < end; j++) peak = Math.max(peak, Number(peaks[j]) || 0);
+        const amp = Math.max(1.5, Math.min(1, peak) * 13);
         const x = (i + 0.5) * width / barCount;
-        ctx.strokeStyle = x < playedX ? playedColor : idleColor;
+        ctx.strokeStyle = x <= playedX ? playedColor : idleColor;
         ctx.beginPath();
         ctx.moveTo(x, height / 2 - amp);
         ctx.lineTo(x, height / 2 + amp);
@@ -2948,12 +4296,12 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
     function aggregateSpeakers() {
       const map = new Map();
       let totalSec = 0, totalChars = 0;
-      for (const l of selectedLines()) {
+      for (const [index, l] of selectedLines().entries()) {
         const who = matchedSpeaker(l);
         if (!who) continue;
         const dur = Math.max(0, l.duration_sec || 0);
         const chars = (l.text || '').length;
-        const cur = map.get(who) || { who, dur: 0, count: 0, chars: 0 };
+        const cur = map.get(who) || { who, dur: 0, count: 0, chars: 0, first: index };
         cur.dur += dur;
         cur.count += 1;
         cur.chars += chars;
@@ -3012,14 +4360,14 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
         const initial = speakerInitial(s.who);
         const sub = (useDuration ? fmtMS(s.dur) : (s.chars + ' 字')) + ' · ' + s.count + ' 次发言' + (useDuration ? (' · ' + s.chars + ' 字') : '');
         return (
-          '<div class="speaker-bar">' +
+          '<button type="button" class="speaker-bar" data-line="' + s.first + '" aria-label="定位 ' + escHtml(s.who) + ' 的发言">' +
             '<span class="avatar" aria-hidden="true" style="background:' + color + '">' + escHtml(initial) + '</span>' +
             '<span class="info">' +
               '<span class="row1"><span class="name">' + escHtml(s.who) + '</span><span class="pct">' + (pct * 100).toFixed(1) + '%</span></span>' +
               '<span class="progress"><span class="fill" style="width:' + (pct * 100).toFixed(2) + '%;background:' + color + ';"></span></span>' +
               '<span class="sub">' + escHtml(sub) + '</span>' +
             '</span>' +
-          '</div>'
+          '</button>'
         );
       }).join('');
 
@@ -3039,9 +4387,44 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
     // ═══════════════════════════════════════════════════
     // 15) 问答抽屉
     // ═══════════════════════════════════════════════════
+    const chatView = { recording: null, nodes: new Map(), scrollTop: 0 };
+
+    function updateLatestChatButton() {
+      const recording = state.selected;
+      $('btnLatestChatReply').hidden = !recording || recording.chatFollow || !recording.chatHasNewReply;
+    }
+
+    function restoreChatScroll() {
+      const recording = chatView.recording;
+      if (!recording || !chatVisible()) return;
+      const box = $('chatHistory');
+      box.scrollTop = recording.chatFollow ? box.scrollHeight : recording.chatScrollTop;
+      chatView.scrollTop = recording.chatScrollTop = box.scrollTop;
+    }
+
+    function observeChatScroll() {
+      const recording = chatView.recording;
+      if (!recording || !chatVisible()) return;
+      const box = $('chatHistory');
+      if (box.scrollTop === chatView.scrollTop) return;
+      chatView.scrollTop = recording.chatScrollTop = box.scrollTop;
+      recording.chatFollow = box.scrollHeight - box.scrollTop - box.clientHeight < 20;
+      if (recording.chatFollow) recording.chatHasNewReply = false;
+      updateLatestChatButton();
+    }
+
+    function noteChatReply(recording) {
+      if (!recording.chatFollow) recording.chatHasNewReply = true;
+      if (recording !== state.selected) return;
+      if (recording.chatFollow) restoreChatScroll();
+      updateLatestChatButton();
+    }
+
     function renderChatControls() {
       const recording = state.selected;
-      $('chatSend').disabled = !recording?.loaded || Boolean(recording.chatInFlight || recording.clearingChat);
+      const unavailable = missingImportedTranscript(recording);
+      $('chatInput').disabled = Boolean(unavailable);
+      $('chatSend').disabled = !recording?.loaded || unavailable || Boolean(recording.chatInFlight || recording.clearingChat);
       $('btnChatMic').disabled = $('chatSend').disabled || manualChatPhase === 'RECOGNIZING';
       $('btnChatClear').disabled = !recording?.chatMessages.length || Boolean(
         recording.chatInFlight || recording.wakeChatInFlight || recording.clearingChat,
@@ -3050,21 +4433,75 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
 
     function renderChatHistory() {
       const box = $('chatHistory');
-      const messages = state.selected?.chatMessages || [];
-      box.innerHTML = messages.length ? messages.map((message) => {
-        const cls = message.role === 'user' ? 'user' : message.typing ? 'bot typing' : 'bot';
-        return '<div class="chat-msg ' + cls + '"><div class="who">' +
-          (message.role === 'user' ? '你' : '小云') + '</div><div class="bubble-box">' +
-          escHtml(message.text) + '</div></div>';
-      }).join('') : '<p class="summary-placeholder">询问这条录音中的内容</p>';
-      box.scrollTop = box.scrollHeight;
+      const recording = state.selected;
+      const switched = chatView.recording !== recording;
+      if (switched) {
+        box.replaceChildren();
+        chatView.nodes.clear();
+        chatView.recording = recording;
+        chatView.scrollTop = 0;
+      } else {
+        observeChatScroll();
+      }
+      const messages = recording?.chatMessages || [];
+      const retained = new Set(messages);
+      for (const [message, { row }] of chatView.nodes) {
+        if (retained.has(message)) continue;
+        row.remove();
+        chatView.nodes.delete(message);
+      }
+      if (messages.length) {
+        box.querySelector('.summary-placeholder')?.remove();
+        messages.forEach((message, index) => {
+          let entry = chatView.nodes.get(message);
+          if (!entry) {
+            const row = document.createElement('div');
+            row.className = 'chat-msg ' + (message.role === 'user' ? 'user' : 'bot');
+            row.classList.toggle('typing', Boolean(message.typing));
+            const who = document.createElement('div');
+            who.className = 'who';
+            who.textContent = message.role === 'user' ? '你' : '小云';
+            const bubble = document.createElement('div');
+            bubble.className = 'bubble-box';
+            const text = document.createTextNode(message.text);
+            bubble.append(text);
+            row.append(who, bubble);
+            entry = { row, text };
+            chatView.nodes.set(message, entry);
+          }
+          if (box.children[index] !== entry.row) box.insertBefore(entry.row, box.children[index] || null);
+        });
+      } else {
+        let placeholder = box.querySelector('.summary-placeholder');
+        if (!placeholder) {
+          placeholder = document.createElement('p');
+          placeholder.className = 'summary-placeholder';
+          box.append(placeholder);
+        }
+        placeholder.textContent = missingImportedTranscript(recording) ? '暂无转录可用于问答' : '询问这条录音中的内容';
+      }
+      if (switched || recording?.chatFollow) restoreChatScroll();
+      updateLatestChatButton();
       renderChatControls();
+    }
+
+    function updateChatAnswer(recording, answer, text) {
+      const previous = answer.text;
+      if (previous === text) return;
+      answer.text = text;
+      const entry = recording === state.selected ? chatView.nodes.get(answer) : null;
+      if (entry) {
+        observeChatScroll();
+        if (text.startsWith(previous)) entry.text.appendData(text.slice(previous.length));
+        else entry.text.data = text;
+      }
+      noteChatReply(recording);
     }
 
     async function sendChat() {
       const recording = state.selected;
       const text = $('chatInput').value.trim();
-      if (!recording?.loaded || !text || recording.chatInFlight || recording.clearingChat) return;
+      if (!recording?.loaded || !text || missingImportedTranscript(recording) || recording.chatInFlight || recording.clearingChat) return;
       if (manualChatPhase !== 'IDLE') { toast('请先完成或取消语音输入'); return; }
       $('chatInput').value = '';
       recording.chatDraft = '';
@@ -3080,26 +4517,36 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
         const response = await runAssistantStreamSse({
           userTxt: text, who: '我', sessionId, meetingSessionId: recording.id, useTts,
           shouldPlayAudio: () => recording === state.selected,
-          onTextDelta: (full) => {
-            answer.text = full;
-            if (recording === state.selected) renderChatHistory();
-          },
+          onTextDelta: (full) => updateChatAnswer(recording, answer, full),
         });
-        answer.text = response.fullText?.trim() || '（模型无回复）';
+        updateChatAnswer(recording, answer, response.fullText?.trim() || '（模型无回复）');
         if (useTts && recording === state.selected && response.fullText && !response.usedStreamTts) {
           await playTts(response.fullText, sessionId);
         }
       } catch (error) {
-        answer.text = '问答失败。' + error.message;
+        updateChatAnswer(recording, answer, '问答失败。' + error.message);
       } finally {
         answer.typing = false;
         recording.chatInFlight = false;
         recording.chatRevision++;
-        if (recording === state.selected) renderChatHistory();
+        if (recording === state.selected) {
+          chatView.nodes.get(answer)?.row.classList.remove('typing');
+          renderChatControls();
+        }
       }
     }
 
     function initChat() {
+      $('chatHistory').addEventListener('scroll', observeChatScroll, { passive: true });
+      $('btnLatestChatReply').onclick = () => {
+        const recording = state.selected;
+        if (!recording) return;
+        $('chatHistory').focus({ preventScroll: true });
+        recording.chatFollow = true;
+        recording.chatHasNewReply = false;
+        restoreChatScroll();
+        updateLatestChatButton();
+      };
       $('chatSend').onclick = sendChat;
       $('btnChatMic').onclick = startOrToggleManualChatVoice;
       $('chatInput').addEventListener('keydown', (event) => {
@@ -3115,6 +4562,9 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
           const response = await fetch(recordingPath(recording, '/chat'), { method: 'DELETE' });
           if (!response.ok) throw new Error('无法清空对话');
           recording.chatMessages = [];
+          recording.chatFollow = true;
+          recording.chatHasNewReply = false;
+          recording.chatScrollTop = 0;
         } catch (error) {
           if (recording === state.selected) toast(error.message);
         } finally {
@@ -3125,10 +4575,10 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
       };
     }
 
-    // 将唤醒状态同步到顶部录音区。
+    // 将唤醒状态同步到录音栏。
     function updateWakeStatus(kind, label) {
       const el = $('chatWakeState');
-      el.hidden = !state.liveRunning || state.liveStopping;
+      el.hidden = state.capture !== state.selected || !state.liveRunning || state.liveStopping;
       el.textContent = '小云小云 · ' + (label || ({
         idle: '随会议录音开启唤醒监听',
         monitoring: '监听中',
@@ -3162,13 +4612,17 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
     function bootstrap() {
       window.EchoPassTheme.init({
         onThemeChanged: () => {
+          captureWave.updateTheme();
           try { drawWaveform(); } catch (_) {}
         },
       });
-      renderCaptureControls();
+      updateRecordingPresentation();
       setFabState('idle');
       initTabs();
-      initRecordingDeletion();
+      initTranscriptInteractions();
+      initLocalTranscript();
+      initRecordingActions();
+      initRecordingImports();
       renderSpeakerSettings();
       initAudioPlayer();
       initChat();
@@ -3176,14 +4630,16 @@ registerProcessor('pcm-resampler', PcmResamplerProcessor);
         $, api, escHtml, fmtMS, seekAudioTo, scrollTranscriptToLineIdx,
         getRecording: () => state.selected, recordingPath,
       });
+      initWorkbenchPanels();
+      setToolsTab('summary', false);
       switchTab('transcript');
-      renderTranscript();
       renderChatHistory();
       refreshHealth();
       initRecordingLibrary();
       window.addEventListener('online', () => {
         const recording = state.capture;
         if (recording && state.liveRunning) libraryAudio.upload(recording, api).catch(() => {});
+        scheduleImportPoll(0);
       });
       document.addEventListener('visibilitychange', () => {
         if (document.hidden && state.liveRunning) state.capture?.audio.checkpoint();
